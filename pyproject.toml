@@ -12,8 +12,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: Apache Software License",
 ]
-name = "nomad-encyclopedia"
-description = "Nomad encyclopedia plugin"
+name = "nomad-materials"
+description = "Nomad Materials plugin"
 version = "0.1.0"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/TheaDene/nomad-encyclopedia"
+Repository = "https://github.com/TheaDene/nomad-materials"
 
 [project.optional-dependencies]
 dev = ["ruff", "pytest", "structlog"]
@@ -110,11 +110,10 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[project.entry-points.'nomad.plugin']
+[project.entry-points."nomad.plugin"]
+nomad_materials_app = "nomad_materials.apps:MATERIALS"
+nomad_materials_schema = "nomad_materials.schema_packages:materials_schema_entry_point"
 
-schema_package_entry_point = "nomad_encyclopedia.schema_packages:schema_package_entry_point"
-
-app_entry_point = "nomad_encyclopedia.apps:app_entry_point"
 
 [tool.cruft]
 # Avoid updating workflow files, this leads to permissions issues

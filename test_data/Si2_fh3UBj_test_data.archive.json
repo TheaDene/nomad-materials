@@ -1,0 +1,67 @@
+{
+  "data": {
+    "m_def": "nomad_materials.schema_packages.materials_schema.MaterialsEntry",
+    "materials": {
+      "m_def": "nomad_materials.schema_packages.materials_schema.Materials",
+      "name": "fh3UBjhUVm4nxzeRd2JJuqw5oXYa",
+      "formula": "Si2",
+      "n_entries": 123,
+      "n_unique_authors": 45,
+      "n_unique_uploads": 67,
+      "n_unique_codes": 3,
+      "elements": [
+        "Si"
+      ],
+      "n_elements": 1,
+      "source_entry_ids": [
+        "zSicEipFQ2K1JB9jmaK8QFdhvU7Q"
+      ],
+      "representative_entry_id": "zSicEipFQ2K1JB9jmaK8QFdhvU7Q",
+      "space_group_most_common": "Fd-3m",
+      "space_group_number_most_common": 227,
+      "representative_structure": {
+        "lattice_vectors": [
+          [
+            0.0,
+            2.7154998045156944,
+            2.7154998045156944
+          ],
+          [
+            2.7154998045156944,
+            0.0,
+            2.7154998045156944
+          ],
+          [
+            2.7154998045156944,
+            2.7154998045156944,
+            0.0
+          ]
+        ],
+        "atomic_positions": [
+          {
+            "element": "Si",
+            "fractional": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "element": "Si",
+            "fractional": [
+              0.25,
+              0.25,
+              0.25
+            ]
+          }
+        ]
+      },
+      "nomad_gui_url": "https://nomad-lab.eu/prod/v1/gui/materials/fh3UBjhUVm4nxzeRd2JJuqw5oXYa",
+      "prototype_label": "diamond",
+      "material_key": "fh3UBjhUVm4nxzeRd2JJuqw5oXYa",
+      "pearson_symbol": "cF8",
+      "crystal_system_most_common": "cubic",
+      "bravais_lattice_most_common": "cF"
+    }
+  }
+}
