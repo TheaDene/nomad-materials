@@ -15,7 +15,7 @@ from nomad_materials_pipeline.util import write_json
 class Step0RankMaterials:
     name: str = "step0_rank_materials"
 
-    def run(self, cfg: PipelineConfig, g: GlobalPaths, logger) -> Any:  # noqa: ANN401
+    def run(self, cfg: PipelineConfig, g: GlobalPaths, logger) -> Any:
         client = NomadClient(base_url=cfg.base_url, owner=cfg.owner)
 
         logger.info("Step0: fetching top %d material_ids...", cfg.top_material_ids)
@@ -29,17 +29,16 @@ class Step0RankMaterials:
             try:
                 s = client.fetch_material_stats(mid)
                 rows.append(s)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 failures += 1
                 logger.warning("Step0: failed fetch_material_stats for %s: %s", mid, str(e))
 
         if not rows:
-            raise RuntimeError("Step0: no stats collected (all failed?)")  # noqa: TRY003
+            raise RuntimeError("Step0: no stats collected (all failed?)")
 
         df = pd.DataFrame(rows)
 
-        # Score (simple, readable heuristic; keep it explicit)
-        # You can change this later without affecting structure.
+        # Score
         df["score"] = (
             df["n_entries"].astype(float).clip(lower=1).apply(lambda x: float(x)).map(lambda x: __import__("math").log10(x + 1))
             + df["n_unique_authors"].astype(float).map(lambda x: __import__("math").log10(x + 1))

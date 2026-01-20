@@ -1,63 +1,82 @@
 # NOMAD Materials Pipeline
 
-A small, linear analysis pipeline that selects “interesting” NOMAD `material_id`s,
-fetches representative structures, optionally prepares and symmetry-filters them,
-selects representatives (“prototypes”), and finally writes per-material
-`.archive.json` files for downstream use (e.g. ingestion by the
-**nomad-materials** plugin).
+A small, linear analysis pipeline that selects **interesting** NOMAD `material_id`s,
+fetches **all associated structures** robustly from the NOMAD API, prepares and
+symmetry-filters them, selects **representative prototypes via clustering**, and
+finally writes per-material `.archive.json` files for downstream use (e.g. ingestion
+by the **nomad-materials** plugin).
 
 The pipeline is intentionally simple and readable. It is meant to be run as a
 plain Python script (`run.py`) without any packaging or installation ceremony.
+
+---
+## Repo Structure
+```
+nomad-materials/
+└── dev/
+    ├── README.md
+    ├── run.py
+    └── src/
+        └── nomad_materials_pipeline/
+            ├── __init__.py
+            ├── config.py
+            ├── logging.py
+            ├── paths.py
+            ├── util.py
+            ├── io/
+            │   ├── __init__.py
+            │   └── nomad_api.py
+            └── pipeline/
+            │   ├── __init__.py
+            │   ├── run.py
+            │   ├── step_base.py
+            │   └── steps/
+            │       ├── __init__.py
+            │       ├── rank_materials.py
+            │       ├── fetch_structures.py
+            │       ├── prep_symmetry.py
+            │       ├── build_prototypes.py
+            │       └── build_archives.py
+            └── algorithms/
+                ├── __init__.py
+                ├── prototype_cluster_select.py
+                └── prep_structures_symmetry.py
+
+```
 
 ---
 
 ## Quickstart
 
 ### Requirements
-
 - Python ≥ 3.9 (tested with 3.10–3.12)
 - Internet access to the NOMAD API
 
 ### Setup
-
-Create a virtual environment and install runtime dependencies:
-
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install requests pandas tqdm
 ```
 
-No `pip install -e .` or packaging step is required.
+No packaging or installation step is required.
 
 ---
 
 ## Running the pipeline
 
-The main entrypoint is **`run.py`** in the repository root.
+The main entrypoint is **`dev/run.py`**.
 
 Run all steps:
-
 ```bash
-python run.py \
+python dev/run.py \
   --workdir analysis_runs/demo \
   --steps 0,1,2,3,4
 ```
 
-Run only a subset of steps:
-
-```bash
-# Only rank and select material IDs
-python run.py --workdir analysis_runs/demo --steps 0
-
-# Only rebuild archives (requires existing representatives)
-python run.py --workdir analysis_runs/demo --steps 4
-```
-
 Recompute outputs even if files already exist:
-
 ```bash
-python run.py \
+python dev/run.py \
   --workdir analysis_runs/demo \
   --steps 0,1,2,3,4 \
   --no-skip-existing
@@ -66,9 +85,6 @@ python run.py \
 ---
 
 ## Output directory layout
-
-All outputs are written under `--workdir`:
-
 ```
 analysis_runs/demo/
   00_rank/
@@ -87,17 +103,6 @@ analysis_runs/demo/
     pipeline.log
 ```
 
-### Important files
-
-- **`ranked_materials.csv`**  
-  All ranked candidates with statistics and score.
-
-- **`selected_material_ids.json`**  
-  Final list of material IDs that pass thresholds and are processed further.
-
-- **`<material_id>.archive.json`**  
-  Final per-material archive file used downstream.
-
 ---
 
 ## Pipeline steps
@@ -105,83 +110,73 @@ analysis_runs/demo/
 ### Step 0 — Rank and select materials
 **Code:** `pipeline/steps/rank_materials.py`
 
-- Fetches top material IDs from NOMAD.
-- Computes:
+- Queries NOMAD for candidate `material_id`s.
+- Computes statistics:
   - number of entries
   - unique authors
   - unique uploads
   - unique codes
-- Applies thresholds and ranks materials by a simple log-scaled score.
+- Applies thresholds and ranks materials using a simple log-scaled score.
 
-Relevant options:
-- `--top-material-ids`
-- `--analyze-top`
-- `--min-authors`
-- `--min-uploads`
-- `--min-codes`
-- `--elements Si O ...` (optional element filter)
+Outputs:
+- `ranked_materials.csv`
+- `selected_material_ids.json`
 
 ---
 
-### Step 1 — Fetch structures
-**Code:** `pipeline/steps/fetch_structures.py`
+### Step 1 — Fetch structures (robust, full fetch)
+**Code:** `pipeline/steps/fetch_structures.py`  
+**API logic:** `io/nomad_api.py`
 
-- Fetches entry documents for each material ID.
-- Writes raw entry data as JSONL.
+- Fetches **all entry archives** for each `material_id` using the NOMAD
+  `entries/archive/query` endpoint.
+- Uses **cursor-based pagination** (`page_after_value`) to avoid deep paging issues.
+- Automatically falls back to `page_size=1` if a bulk request fails.
+- **Skips individual broken entries** if an archive repeatedly fails to load,
+  while continuing with the rest of the material.
 
-This step can:
-- Call an existing legacy script (if configured), or
-- Fall back to a minimal NOMAD API query.
+This step is designed to *never get stuck* on a single bad entry.
 
 Output:
-- `01_structures/<material_id>.jsonl`
+- `01_structures/<material_id>.jsonl` (flattened structures)
 
 ---
 
-### Step 2 — Prepare / symmetry filtering
+### Step 2 — Prepare structures & symmetry
 **Code:** `pipeline/steps/prep_symmetry.py`
 
-- Prepares raw structures for clustering and selection.
-- Typical tasks:
-  - remove volume-per-atom outliers
-  - drop very large structures
-  - compute or normalize symmetry information
-
-If no external prep script is configured, this step is a pass-through.
+- Filters and prepares structures for comparison and clustering.
+- Typical operations:
+  - drop invalid geometries
+  - filter by volume-per-atom range
+  - filter by maximum atom count
+  - compute symmetry (space group, crystal system, etc.)
 
 Output:
 - `02_prepped/<material_id>.jsonl`
 
-Relevant options:
-- `--symmetry-tol`
-- `--max-atoms`
-- `--vpa-min`, `--vpa-max`
-- `--max-vacuum-ratio`
-
 ---
 
-### Step 3 — Build prototypes / representatives
+### Step 3 — Build prototypes (clustering-based)
 **Code:** `pipeline/steps/build_prototypes.py`
 
-- Selects a representative structure per material.
-- Can call an existing prototype-selection script.
-- Fallback behavior: uses the first prepared structure.
+- Clusters prepared structures per material.
+- Selects a **representative structure** from the dominant cluster.
+- This replaces the earlier “take first structure” fallback.
 
 Output:
 - `03_prototypes/representatives/<material_id>.json`
 
-Relevant options:
-- `--max-prototypes`
-- `--drop-vpa-factor`
-
 ---
 
-### Step 4 — Build archives
+### Step 4 — Build material archives
 **Code:** `pipeline/steps/build_archives.py`
 
-- Builds a single `.archive.json` per material.
-- Prefers reduced chemical formula if available.
-- Embeds pipeline parameters for traceability.
+- Aggregates per-material information:
+  - entry counts
+  - author/upload/code statistics
+  - representative entry ID
+- Writes a single archive file per material.
 
 Output:
 - `04_archives/<material_id>.archive.json`
@@ -189,35 +184,24 @@ Output:
 ---
 
 ## Logging
-
 Logs are written to:
-
 ```
-logs/pipeline.log
+analysis_runs/<workdir>/logs/pipeline.log
 ```
 
-Warnings are emitted if individual NOMAD requests fail; the pipeline continues
-with remaining materials.
+Warnings are emitted if individual NOMAD requests or entries fail; the pipeline
+continues with remaining data.
 
 ---
 
-## Development notes
-
-- All NOMAD HTTP requests are isolated in:
-  ```
-  io/nomad_api.py
-  ```
-  If NOMAD endpoints or aggregation formats change, fix them there.
-
-- Each pipeline step is self-contained and can be modified independently.
-
-- The pipeline is designed to be read top-down:
-  - start with `run.py`
-  - then `pipeline/run.py`
-  - then individual steps in `pipeline/steps/`
+## Design notes
+- All NOMAD API interaction is isolated in `io/nomad_api.py`.
+- The pipeline is intentionally linear and readable.
+- Each step can be run independently if its inputs already exist.
+- The code is optimized for **robustness over raw speed** when dealing with large
+  and heterogeneous NOMAD datasets.
 
 ---
 
 ## License / attribution
-
 Internal research code. Add license information here if needed.

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import json
 from pathlib import Path
 from typing import Any, Iterable
@@ -9,18 +8,6 @@ from typing import Any, Iterable
 def mkdir(p: Path) -> None:
     """Create directory including parents; no error if it exists."""
     p.mkdir(parents=True, exist_ok=True)
-
-
-def import_module_from_repo_root(repo_root: Path, module_name: str) -> Any:
-    """
-    Import a module that lives at repo root (outside src/).
-    This keeps migration easy while older scripts still live next to run.py.
-    """
-    import sys
-
-    if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
-    return importlib.import_module(module_name)
 
 
 def write_json(path: Path, obj: Any) -> None:

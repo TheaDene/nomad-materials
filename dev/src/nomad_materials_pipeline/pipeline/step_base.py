@@ -17,5 +17,5 @@ class StepResult:
 class Step(Protocol):
     name: str
 
-    def run(self, cfg: PipelineConfig, g: GlobalPaths, logger) -> StepResult:  # noqa: ANN001
+    def run(self, cfg: PipelineConfig, g: GlobalPaths, logger) -> StepResult:
         ...

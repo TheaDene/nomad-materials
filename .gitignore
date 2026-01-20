@@ -128,3 +128,7 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# local notes / mockups
+Mockup_material_overview.png
+materials_page_wireframe.md

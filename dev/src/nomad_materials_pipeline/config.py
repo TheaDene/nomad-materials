@@ -39,9 +39,3 @@ class PipelineConfig:
     # Execution control
     steps: Sequence[int] = (0, 1, 2, 3, 4)
     skip_existing: bool = True
-
-    # Optional: hook in your existing standalone scripts/modules if you want
-    # (these are imported dynamically by step1/2/3 wrappers below)
-    stage1_module: str = "stage1_two_step_fetch_material_structures"
-    stage2_module: str = "prep_structures_symmetry"
-    stage3_module: str = "prototype_cluster_select"
