@@ -1,124 +1,186 @@
 from nomad.config.models.plugins import AppEntryPoint
 from nomad.config.models.ui import (
     App,
-    Menu, MenuItemPeriodicTable, MenuItemTerms, MenuItemHistogram,
     Column,
+    Menu,
+    MenuItemHistogram,
+    MenuItemPeriodicTable,
+    MenuItemTerms,
     SearchQuantities,
 )
 
 # schema = "nomad_materials.schema_packages.materials_schema.Materials"
-entry_schema = "nomad_materials.schema_packages.materials_schema.MaterialsEntry"
-section_schema = "nomad_materials.schema_packages.materials_schema.Materials"
+entry_schema = 'nomad_materials.schema_packages.materials_schema.MaterialsEntry'
+section_schema = 'nomad_materials.schema_packages.materials_schema.Materials'
 
 MATERIALS = AppEntryPoint(
-    name="Materials",
-    description="Materials (NOMAD app)",
+    name='Materials',
+    description='Materials (NOMAD app)',
     app=App(
-        label="Materials",
-        path="materials",
-        category="Theory",
-        description="Browse crystalline materials.",
+        label='Materials',
+        path='materials',
+        category='Theory',
+        description='Browse crystalline materials.',
         search_quantities=SearchQuantities(
-            include=[f"*#{entry_schema}"],
+            include=[f'*#{entry_schema}'],
         ),
-        filters_locked={
-            "section_defs.definition_qualified_name": [f"{entry_schema}"]
-        },
+        filters_locked={'section_defs.definition_qualified_name': [f'{entry_schema}']},
         columns=[
-            Column(quantity=f"data.materials.formula#{entry_schema}", label="formula", selected=True),
-            Column(quantity=f"data.materials.name#{entry_schema}", label="name", selected=True),
-            Column(quantity=f"data.materials.prototype_label#{entry_schema}", label="prototype", selected=True),
-            Column(quantity=f"data.materials.space_group_most_common#{entry_schema}", label="space group", selected=True),
-            Column(quantity=f"data.materials.space_group_number_most_common#{entry_schema}", label="sg #", selected=False),
-            Column(quantity=f"data.materials.n_elements#{entry_schema}", label="n elements", selected=True),
-            Column(quantity=f"data.materials.n_entries#{entry_schema}", label="entries", selected=True),
-            Column(quantity=f"data.materials.dominant_prototype_fraction#{entry_schema}", label="dominant frac", selected=True),
-            Column(quantity=f"data.materials.band_gap_median#{entry_schema}", label="band gap (median)", selected=True),
-            Column(quantity=f"data.materials.metal_fraction#{entry_schema}", label="metal frac", selected=False),
+            Column(
+                quantity=f'data.materials.formula#{entry_schema}',
+                label='formula',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.name#{entry_schema}',
+                label='name',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.prototype_label#{entry_schema}',
+                label='prototype',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.space_group_most_common#{entry_schema}',
+                label='space group',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.space_group_number_most_common#{entry_schema}',
+                label='sg #',
+                selected=False,
+            ),
+            Column(
+                quantity=f'data.materials.n_elements#{entry_schema}',
+                label='n elements',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.n_entries#{entry_schema}',
+                label='entries',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.dominant_prototype_fraction#{entry_schema}',
+                label='dominant frac',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.band_gap_median#{entry_schema}',
+                label='band gap (median)',
+                selected=True,
+            ),
+            Column(
+                quantity=f'data.materials.metal_fraction#{entry_schema}',
+                label='metal frac',
+                selected=False,
+            ),
         ],
         menu=Menu(
-            title="Materials",
+            title='Materials',
             items=[
                 Menu(
-                    title="Formula",
-                    items=[MenuItemTerms(quantity=f"data.materials.formula#{entry_schema}")],
-                ),
-                Menu(
-                    title="Structure",
+                    title='Formula',
                     items=[
-                        MenuItemTerms(quantity=f"data.materials.prototype_label#{entry_schema}"),
-                        MenuItemTerms(quantity=f"data.materials.space_group_most_common#{entry_schema}"),
-                        MenuItemTerms(quantity=f"data.materials.crystal_system_most_common#{entry_schema}"),
-                        MenuItemTerms(quantity=f"data.materials.bravais_lattice_most_common#{entry_schema}"),
-                        MenuItemTerms(quantity=f"data.materials.pearson_symbol#{entry_schema}"),
+                        MenuItemTerms(quantity=f'data.materials.formula#{entry_schema}')
                     ],
                 ),
                 Menu(
-                    title="Space group",
-                    items=[MenuItemTerms(
-                        quantity=f"data.materials.space_group_most_common#{entry_schema}"
-                    )],
-                ),
-                Menu(
-                    title="Elements",
-                    items=[MenuItemPeriodicTable(quantity=f"data.materials.elements#{entry_schema}")],
-                ),
-                Menu(
-                    title="Coverage",
+                    title='Structure',
                     items=[
-                        MenuItemHistogram(quantity=f"data.materials.n_entries#{entry_schema}"),
-                        MenuItemHistogram(quantity=f"data.materials.n_unique_authors#{entry_schema}"),
-                        MenuItemHistogram(quantity=f"data.materials.n_unique_uploads#{entry_schema}"),
-                        MenuItemHistogram(quantity=f"data.materials.n_unique_codes#{entry_schema}"),
+                        MenuItemTerms(
+                            quantity=f'data.materials.prototype_label#{entry_schema}'
+                        ),
+                        MenuItemTerms(
+                            quantity=f'data.materials.space_group_most_common#{entry_schema}'
+                        ),
+                        MenuItemTerms(
+                            quantity=f'data.materials.crystal_system_most_common#{entry_schema}'
+                        ),
+                        MenuItemTerms(
+                            quantity=f'data.materials.bravais_lattice_most_common#{entry_schema}'
+                        ),
+                        MenuItemTerms(
+                            quantity=f'data.materials.pearson_symbol#{entry_schema}'
+                        ),
+                    ],
+                ),
+                Menu(
+                    title='Space group',
+                    items=[
+                        MenuItemTerms(
+                            quantity=f'data.materials.space_group_most_common#{entry_schema}'
+                        )
+                    ],
+                ),
+                Menu(
+                    title='Elements',
+                    items=[MenuItemPeriodicTable(quantity='results.material.elements')],
+                ),
+                Menu(
+                    title='Coverage',
+                    items=[
+                        MenuItemHistogram(
+                            quantity=f'data.materials.n_entries#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.materials.n_unique_authors#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.materials.n_unique_uploads#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.materials.n_unique_codes#{entry_schema}'
+                        ),
                     ],
                 ),
             ],
         ),
         dashboard={
-            "widgets": [
-                        {
-                    "type": "periodic_table",
-                    "title": "Elements",
-                    "quantity": f"data.materials.elements#{entry_schema}",
-                    "layout": {
-                        "lg": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 0},
-                        "md": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 0},
-                        "sm": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 0},
-                        "xl": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 0},
-                        "xxl": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 0},
+            'widgets': [
+                {
+                    'type': 'periodic_table',
+                    'title': 'Elements',
+                    'quantity': 'results.material.elements',
+                    'layout': {
+                        'lg': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 0},
+                        'md': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 0},
+                        'sm': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 0},
+                        'xl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 0},
+                        'xxl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 0},
                     },
                 },
                 {
-                    "type": "terms",
-                    "title": "Most common space groups",
-                    "quantity": f"data.materials.space_group_most_common#{entry_schema}",
+                    'type': 'terms',
+                    'title': 'Most common space groups',
+                    'quantity': f'data.materials.space_group_most_common#{entry_schema}',
                     # optional: show top N buckets
                     # "size": 20,
                     # optional: sort by count desc (default in most setups)
                     # "order": {"_count": "desc"},
-                    "layout": {
-                        "lg": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 12, "y": 0},
-                        "md": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 8},
-                        "sm": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 8},
-                        "xl": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 12, "y": 0},
-                        "xxl": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 13, "y": 0},
+                    'layout': {
+                        'lg': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 12, 'y': 0},
+                        'md': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 8},
+                        'sm': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 8},
+                        'xl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 12, 'y': 0},
+                        'xxl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 13, 'y': 0},
                     },
                 },
                 {
-                    "type": "terms",
-                    "title": "Most common prototypes",
-                    "quantity": f"data.materials.prototype_label#{entry_schema}",
+                    'type': 'terms',
+                    'title': 'Most common prototypes',
+                    'quantity': f'data.materials.prototype_label#{entry_schema}',
                     # "size": 20,
                     # "order": {"_count": "desc"},
-                    "layout": {
-                        "lg": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 8},
-                        "md": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 16},
-                        "sm": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 16},
-                        "xl": {"h": 8, "minH": 6, "minW": 6, "w": 12, "x": 0, "y": 8},
-                        "xxl": {"h": 8, "minH": 6, "minW": 6, "w": 13, "x": 0, "y": 8},
+                    'layout': {
+                        'lg': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 8},
+                        'md': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 16},
+                        'sm': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 16},
+                        'xl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 8},
+                        'xxl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 13, 'x': 0, 'y': 8},
                     },
                 },
-
             ]
         },
     ),

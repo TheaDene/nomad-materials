@@ -61,7 +61,244 @@
       "material_key": "fh3UBjhUVm4nxzeRd2JJuqw5oXYa",
       "pearson_symbol": "cF8",
       "crystal_system_most_common": "cubic",
-      "bravais_lattice_most_common": "cF"
+      "bravais_lattice_most_common": "cF",
+      "description": "Silicon crystallizes in the diamond cubic structure, a highly symmetric crystal lattice that plays a central role in determining its physical and electronic properties. In this structure, each silicon atom is tetrahedrally coordinated to four nearest neighbors through strong covalent bonds. The lattice can be described as two interpenetrating face-centered cubic (FCC) sublattices, displaced along the body diagonal by one quarter of its length. This geometry leads to a low packing density compared to close-packed metals, but it maximizes bond directionality and structural stability.\n The bonding in diamond-structured silicon arises from sp³ hybridization of the valence electrons. Each silicon atom shares one electron with each of its four neighbors, forming localized covalent bonds. This bonding scheme results in a rigid lattice with high mechanical strength and relatively low atomic mobility at room temperature. As a consequence, crystalline silicon has a high melting point (~1414 °C) and excellent thermal stability, making it suitable for high-temperature and long-term applications.\nOne of the most important physical consequences of the diamond structure is silicon’s electronic band structure. The strong covalent bonding leads to the formation of a valence band filled with electrons and a conduction band separated by an indirect band gap of approximately 1.1 eV at room temperature. Because the band gap is indirect, electronic transitions between the valence and conduction bands require a change in crystal momentum, which suppresses light emission. This is why silicon is inefficient as a light-emitting material but highly effective for electronic devices.\nThe crystal symmetry also strongly influences charge transport. In pure, defect-free silicon, electrons and holes can move through the lattice with relatively high mobility, limited primarily by phonon scattering. The periodic diamond lattice supports well-defined vibrational modes (phonons), which govern thermal conductivity. As a result, crystalline silicon exhibits relatively high thermal conductivity compared to many other semiconductors.\nFinally, the diamond structure provides a robust framework for controlled modification through doping. Substitutional impurities such as boron or phosphorus can replace silicon atoms without significantly distorting the lattice, enabling precise tuning of electrical conductivity. This combination of structural stability, predictable electronic behavior, and dopability makes diamond-structured silicon the foundational material of modern semiconductor technology."
+    },
+    "entries": [
+      {"entry_id": "zSicEipFQ2K1JB9jmaK8QFdhvU7Q"},
+      {"entry_id": "zSicEipFQ2K1JB9jmaK8QFdhvU7Q"},
+      {"entry_id": "zSicEipFQ2K1JB9jmaK8QFdhvU7Q"},
+      {"entry_id": "zSicEipFQ2K1JB9jmaK8QFdhvU7Q"},
+      {"entry_id": "zSicEipFQ2K1JB9jmaK8QFdhvU7Q"}
+    ]
+  },
+  "results": {
+    "material": {
+      "material_id": "fh3UBjhUVm4nxzeRd2JJuqw5oXYa",
+      "material_name": "Silicon",
+      "structural_type": "bulk",
+      "dimensionality": "3D",
+      "elements": [
+        "Si"
+      ],
+      "chemical_formula_descriptive": "Si",
+      "chemical_formula_reduced": "Si",
+      "chemical_formula_hill": "Si2",
+      "chemical_formula_iupac": "Si",
+      "chemical_formula_anonymous": "A",
+      "chemical_formula_reduced_fragments": [
+        "Si"
+      ],
+      "elemental_composition": [
+        {
+          "element": "Si",
+          "mass": 4.663707002015266e-26,
+          "atomic_fraction": 1,
+          "mass_fraction": 1
+        }
+      ],
+      "symmetry": {
+        "bravais_lattice": "cF",
+        "crystal_system": "cubic",
+        "hall_number": 525,
+        "hall_symbol": "F 4d 2 3 -1d",
+        "point_group": "m-3m",
+        "space_group_number": 227,
+        "space_group_symbol": "Fd-3m",
+        "prototype_formula": "C",
+        "prototype_aflow_id": "A_cF8_227_a",
+        "structure_name": "diamond",
+        "strukturbericht_designation": "A4"
+      },
+      "topology": [
+        {
+          "system_id": "results/material/topology/0",
+          "label": "conventional cell",
+          "method": "matid",
+          "description": "The conventional cell of the material from which the subsystem is constructed from.",
+          "material_id": "fh3UBjhUVm4nxzeRd2JJuqw5oXYa",
+          "structural_type": "bulk",
+          "dimensionality": "3D",
+          "elements": [
+            "Si"
+          ],
+          "chemical_formula_descriptive": "Si",
+          "chemical_formula_reduced": "Si",
+          "chemical_formula_hill": "Si8",
+          "chemical_formula_iupac": "Si",
+          "chemical_formula_anonymous": "A",
+          "n_atoms": 8,
+          "atoms": {
+            "m_def": "nomad.datamodel.metainfo.system.Atoms",
+            "atomic_numbers": [
+              14,
+              14,
+              14,
+              14,
+              14,
+              14,
+              14,
+              14
+            ],
+            "species": [
+              14,
+              14,
+              14,
+              14,
+              14,
+              14,
+              14,
+              14
+            ],
+            "labels": [
+              "Si",
+              "Si",
+              "Si",
+              "Si",
+              "Si",
+              "Si",
+              "Si",
+              "Si"
+            ],
+            "positions": [
+              [
+                2.7143e-10,
+                2.7143e-10,
+                0
+              ],
+              [
+                4.0714500000000005e-10,
+                1.35715e-10,
+                4.0714500000000005e-10
+              ],
+              [
+                2.7143e-10,
+                0,
+                2.7143e-10
+              ],
+              [
+                4.0714500000000005e-10,
+                4.0714500000000005e-10,
+                1.35715e-10
+              ],
+              [
+                0,
+                2.7143e-10,
+                2.7143e-10
+              ],
+              [
+                1.35715e-10,
+                1.35715e-10,
+                1.35715e-10
+              ],
+              [
+                0,
+                0,
+                0
+              ],
+              [
+                1.35715e-10,
+                4.0714500000000005e-10,
+                4.0714500000000005e-10
+              ]
+            ],
+            "lattice_vectors": [
+              [
+                5.4286e-10,
+                0,
+                0
+              ],
+              [
+                0,
+                5.4286e-10,
+                0
+              ],
+              [
+                0,
+                0,
+                5.4286e-10
+              ]
+            ],
+            "periodic": [
+              true,
+              true,
+              true
+            ]
+          },
+          "elemental_composition": [
+            {
+              "element": "Si",
+              "mass": 4.663707002015266e-26,
+              "atomic_fraction": 1,
+              "mass_fraction": 1
+            }
+          ],
+          "system_relation": {
+            "type": "root"
+          },
+          "cell": {
+            "a": 5.4286e-10,
+            "b": 5.4286e-10,
+            "c": 5.4286e-10,
+            "alpha": 1.5707963267948966,
+            "beta": 1.5707963267948966,
+            "gamma": 1.5707963267948966,
+            "volume": 1.5997920234565593e-28,
+            "atomic_density": 5.000650011190177e+28,
+            "mass_density": 2332.156647181535
+          },
+          "symmetry": {
+            "bravais_lattice": "cF",
+            "crystal_system": "cubic",
+            "hall_number": 525,
+            "hall_symbol": "F 4d 2 3 -1d",
+            "point_group": "m-3m",
+            "space_group_number": 227,
+            "space_group_symbol": "Fd-3m",
+            "symmetry_method": "MatID",
+            "origin_shift": [
+              0,
+              0,
+              0.5
+            ],
+            "transformation_matrix": [
+              [
+                0,
+                0.5,
+                0.5
+              ],
+              [
+                0.5,
+                0,
+                0.5
+              ],
+              [
+                0.5,
+                0.5,
+                0
+              ]
+            ],
+            "prototype_label_aflow": "A_cF8_227_a",
+            "prototype_name": "diamond",
+            "wyckoff_sets": [
+              {
+                "wyckoff_letter": "a",
+                "indices": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7
+                ],
+                "element": "Si"
+              }
+            ]
+          }
+        }
+      ]
     }
   }
 }
