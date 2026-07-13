@@ -1,3 +1,4 @@
+# nomad-materials/src/nomad_materials/apps/__init__.py
 from nomad.config.models.plugins import AppEntryPoint
 from nomad.config.models.ui import (
     App,
@@ -9,9 +10,15 @@ from nomad.config.models.ui import (
     SearchQuantities,
 )
 
-# schema = "nomad_materials.schema_packages.materials_schema.Materials"
 entry_schema = 'nomad_materials.schema_packages.materials_schema.MaterialsEntry'
 section_schema = 'nomad_materials.schema_packages.materials_schema.Materials'
+
+# NOTE: only quantities that the parser (or the offline augment step) actually
+# populates are exposed as columns / menu items here. Planned quantities that
+# exist in the schema but are not filled yet (band gaps, metal_fraction,
+# author/upload/code coverage, is_scan_type, n_entries_after_filter,
+# n_dense_bins, ...) are deliberately left out until a data source exists,
+# so the GUI never shows permanently empty facets.
 
 MATERIALS = AppEntryPoint(
     name='Materials',
@@ -61,19 +68,26 @@ MATERIALS = AppEntryPoint(
                 label='entries',
                 selected=True,
             ),
+            # populated for raw dbs only (consensus is skipped on
+            # pre-augmented dbs), hence not selected by default
             Column(
                 quantity=f'data.materials.dominant_prototype_fraction#{entry_schema}',
                 label='dominant frac',
-                selected=True,
+                selected=False,
             ),
             Column(
-                quantity=f'data.materials.band_gap_median#{entry_schema}',
-                label='band gap (median)',
-                selected=True,
+                quantity=f'data.materials.representative_mode#{entry_schema}',
+                label='repr. mode',
+                selected=False,
             ),
             Column(
-                quantity=f'data.materials.metal_fraction#{entry_schema}',
-                label='metal frac',
+                quantity=f'data.materials.n_entries_clustered#{entry_schema}',
+                label='entries clustered',
+                selected=False,
+            ),
+            Column(
+                quantity=f'data.materials.rep_mean_similarity#{entry_schema}',
+                label='repr. similarity',
                 selected=False,
             ),
         ],
@@ -107,14 +121,6 @@ MATERIALS = AppEntryPoint(
                     ],
                 ),
                 Menu(
-                    title='Space group',
-                    items=[
-                        MenuItemTerms(
-                            quantity=f'data.materials.space_group_most_common#{entry_schema}'
-                        )
-                    ],
-                ),
-                Menu(
                     title='Elements',
                     items=[MenuItemPeriodicTable(quantity='results.material.elements')],
                 ),
@@ -124,14 +130,19 @@ MATERIALS = AppEntryPoint(
                         MenuItemHistogram(
                             quantity=f'data.materials.n_entries#{entry_schema}'
                         ),
-                        MenuItemHistogram(
-                            quantity=f'data.materials.n_unique_authors#{entry_schema}'
+                    ],
+                ),
+                Menu(
+                    title='Representative',
+                    items=[
+                        MenuItemTerms(
+                            quantity=f'data.materials.representative_mode#{entry_schema}'
                         ),
                         MenuItemHistogram(
-                            quantity=f'data.materials.n_unique_uploads#{entry_schema}'
+                            quantity=f'data.materials.n_entries_clustered#{entry_schema}'
                         ),
                         MenuItemHistogram(
-                            quantity=f'data.materials.n_unique_codes#{entry_schema}'
+                            quantity=f'data.materials.rep_mean_similarity#{entry_schema}'
                         ),
                     ],
                 ),

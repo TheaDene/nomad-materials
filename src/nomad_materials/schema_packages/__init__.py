@@ -1,3 +1,4 @@
+#nomad-materials/src/nomad_materials/schema_package/__init__.py
 from pydantic import Field
 from nomad.config.models.plugins import SchemaPackageEntryPoint
 
