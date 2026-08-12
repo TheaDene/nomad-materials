@@ -1,7 +1,14 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
 from nomad.atomutils import Formula
-from nomad.datamodel.data import ArchiveSection, Schema
-from nomad.datamodel.results import Material, System, Relation, SymmetryNew
+from nomad.datamodel.data import Schema
+from nomad.datamodel.results import (
+    Material,
+    Relation,
+    Results,
+    SymmetryNew,
+    System,
+    WyckoffSet,
+)
 from nomad.metainfo import JSON, Quantity, SchemaPackage, SubSection
 
 import numpy as np
@@ -13,9 +20,10 @@ from nomad.normalizing.topology import add_system, add_system_info
 
 m_package = SchemaPackage(name='nomad_materials.schema_packages.materials_schema')
 
+class MaterialsEntry(Schema):
+    """One entry per material."""
 
-class Materials(ArchiveSection):
-    material_key = Quantity(type=str)
+    material_id = Quantity(type=str)
     formula = Quantity(type=str)
     name = Quantity(type=str)
 
@@ -46,22 +54,10 @@ class Materials(ArchiveSection):
         type=str, description='Human-readable prototype label, e.g. diamond, rock salt.'
     )
     pearson_symbol = Quantity(type=str, description='Pearson symbol, e.g. cF8, hP2.')
-    crystal_system_most_common = Quantity(type=str)
-    bravais_lattice_most_common = Quantity(type=str)
-    space_group_most_common = Quantity(type=str)
-    space_group_number_most_common = Quantity(type=int)
-
-    # --- Consensus / ambiguity ---
-    dominant_prototype_fraction = Quantity(
-        type=float, description='Fraction of entries belonging to dominant prototype.'
-    )
-    n_prototypes = Quantity(
-        type=int, description='Number of prototype clusters observed for this material.'
-    )
-    prototype_counts = Quantity(
-        type=JSON,
-        description='Optional JSON: list/dict of prototype->count or SG->count.',
-    )
+    crystal_system = Quantity(type=str)
+    bravais_lattice = Quantity(type=str)
+    space_group = Quantity(type=str)
+    space_group_number = Quantity(type=int)
 
     # --- Key properties (store distribution summaries, not only means) ---
     # NOTE: not yet populated by the parser/augment step; kept as the planned
@@ -132,42 +128,33 @@ class Materials(ArchiveSection):
         type=JSON, description='Arbitrary JSON describing a representative structure'
     )
 
+    # Wyckoff positions of the representative conventional cell.
+    wyckoff_positions = SubSection(
+        sub_section=WyckoffSet.m_def,
+        repeats=True,
+        description='Wyckoff sets of the representative conventional cell.',
+    )
+
     nomad_gui_url = Quantity(type=str)
     description = Quantity(
         type=str, description='Human-readable description of the material.'
     )
 
-
-class Entry(ArchiveSection):
-    entry_id = Quantity(
-        type=str, description='The unique identifier of the NOMAD entry.'
-    )
-
-
-class MaterialsEntry(Schema):
-    """Top-level entry type that wraps the Materials."""
-
-    materials = SubSection(sub_section=Materials, repeats=False)
-    entries = SubSection(sub_section=Entry, repeats=True)
-
     def normalize(self, archive, logger):
         super().normalize(archive, logger)
 
-        # A MaterialsEntry without a populated materials section (should not
-        # happen via the parser, but is possible for hand-made archives) is
-        # simply left alone.
-        if not self.materials:
-            return
+        if archive.results is None:
+            archive.results = Results()
 
         if not archive.results.material:
             archive.results.material = Material()
-            try:
-                Formula(self.materials.formula).populate(archive.results.material)
-            except Exception as e:
-                logger.warning('could not populate material from formula',
-                               exc_info=e)
+            if self.formula:
+                try:
+                    Formula(self.formula).populate(archive.results.material)
+                except Exception as e:
+                    logger.warning('could not populate material from formula', exc_info=e)
 
-        rs = self.materials.representative_structure
+        rs = self.representative_structure
         if not rs:
             return
 
@@ -202,8 +189,8 @@ class MaterialsEntry(Schema):
         # add_system_info does NOT set these, but the overview expects them:
         conventional.structural_type = 'bulk'
         conventional.dimensionality = '3D'
-        if self.materials.material_key:
-            conventional.material_id = self.materials.material_key
+        if self.material_id:
+            conventional.material_id = self.material_id
 
         # --- symmetry sub-section (SymmetryNew) ---
         try:

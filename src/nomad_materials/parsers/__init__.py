@@ -42,22 +42,22 @@ class MaterialsParserEntryPoint(ParserEntryPoint):
         description="Symmetry/topology backend: 'auto' (MatID then spglib), "
                     "'matid' or 'spglib'.",
     )
-    compute_consensus: bool = Field(
-        True,
-        description='Compute a per-member space-group histogram to fill the '
-                    'consensus/ambiguity fields (dominant fraction, n prototypes).',
-    )
-    consensus_max_members: int = Field(
-        300,
-        description='Cap on the number of members analysed for the consensus '
-                    'histogram (members are sub-sampled above this).',
-    )
-    max_listed_entries: int = Field(
-        0,
-        description='Cap on the number of source entries listed per material '
-                    'archive (0 = list all). n_entries always reports the full '
-                    'count.',
-    )
+    # compute_consensus: bool = Field(
+    #     True,
+    #     description='Compute a per-member space-group histogram to fill the '
+    #                 'consensus/ambiguity fields (dominant fraction, n prototypes).',
+    # )
+    # consensus_max_members: int = Field(
+    #     300,
+    #     description='Cap on the number of members analysed for the consensus '
+    #                 'histogram (members are sub-sampled above this).',
+    # )
+    # max_listed_entries: int = Field(
+    #     0,
+    #     description='Cap on the number of source entries listed per material '
+    #                 'archive (0 = list all). n_entries always reports the full '
+    #                 'count.',
+    # )
 
     def load(self):
         from nomad_materials.parsers.materials_parser import MaterialsParser

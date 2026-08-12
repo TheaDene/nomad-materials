@@ -11,7 +11,6 @@ from nomad.config.models.ui import (
 )
 
 entry_schema = 'nomad_materials.schema_packages.materials_schema.MaterialsEntry'
-section_schema = 'nomad_materials.schema_packages.materials_schema.Materials'
 
 # NOTE: only quantities that the parser (or the offline augment step) actually
 # populates are exposed as columns / menu items here. Planned quantities that
@@ -34,59 +33,52 @@ MATERIALS = AppEntryPoint(
         filters_locked={'section_defs.definition_qualified_name': [f'{entry_schema}']},
         columns=[
             Column(
-                quantity=f'data.materials.formula#{entry_schema}',
+                quantity=f'data.formula#{entry_schema}',
                 label='formula',
                 selected=True,
             ),
             Column(
-                quantity=f'data.materials.name#{entry_schema}',
+                quantity=f'data.name#{entry_schema}',
                 label='name',
                 selected=True,
             ),
             Column(
-                quantity=f'data.materials.prototype_label#{entry_schema}',
+                quantity=f'data.prototype_label#{entry_schema}',
                 label='prototype',
                 selected=True,
             ),
             Column(
-                quantity=f'data.materials.space_group_most_common#{entry_schema}',
+                quantity=f'data.space_group#{entry_schema}',
                 label='space group',
                 selected=True,
             ),
             Column(
-                quantity=f'data.materials.space_group_number_most_common#{entry_schema}',
+                quantity=f'data.space_group_number#{entry_schema}',
                 label='sg #',
                 selected=False,
             ),
             Column(
-                quantity=f'data.materials.n_elements#{entry_schema}',
+                quantity=f'data.n_elements#{entry_schema}',
                 label='n elements',
                 selected=True,
             ),
             Column(
-                quantity=f'data.materials.n_entries#{entry_schema}',
+                quantity=f'data.n_entries#{entry_schema}',
                 label='entries',
                 selected=True,
             ),
-            # populated for raw dbs only (consensus is skipped on
-            # pre-augmented dbs), hence not selected by default
             Column(
-                quantity=f'data.materials.dominant_prototype_fraction#{entry_schema}',
-                label='dominant frac',
-                selected=False,
-            ),
-            Column(
-                quantity=f'data.materials.representative_mode#{entry_schema}',
+                quantity=f'data.representative_mode#{entry_schema}',
                 label='repr. mode',
                 selected=False,
             ),
             Column(
-                quantity=f'data.materials.n_entries_clustered#{entry_schema}',
+                quantity=f'data.n_entries_clustered#{entry_schema}',
                 label='entries clustered',
                 selected=False,
             ),
             Column(
-                quantity=f'data.materials.rep_mean_similarity#{entry_schema}',
+                quantity=f'data.rep_mean_similarity#{entry_schema}',
                 label='repr. similarity',
                 selected=False,
             ),
@@ -97,26 +89,26 @@ MATERIALS = AppEntryPoint(
                 Menu(
                     title='Formula',
                     items=[
-                        MenuItemTerms(quantity=f'data.materials.formula#{entry_schema}')
+                        MenuItemTerms(quantity=f'data.formula#{entry_schema}')
                     ],
                 ),
                 Menu(
                     title='Structure',
                     items=[
                         MenuItemTerms(
-                            quantity=f'data.materials.prototype_label#{entry_schema}'
+                            quantity=f'data.prototype_label#{entry_schema}'
                         ),
                         MenuItemTerms(
-                            quantity=f'data.materials.space_group_most_common#{entry_schema}'
+                            quantity=f'data.space_group#{entry_schema}'
                         ),
                         MenuItemTerms(
-                            quantity=f'data.materials.crystal_system_most_common#{entry_schema}'
+                            quantity=f'data.crystal_system#{entry_schema}'
                         ),
                         MenuItemTerms(
-                            quantity=f'data.materials.bravais_lattice_most_common#{entry_schema}'
+                            quantity=f'data.bravais_lattice#{entry_schema}'
                         ),
                         MenuItemTerms(
-                            quantity=f'data.materials.pearson_symbol#{entry_schema}'
+                            quantity=f'data.pearson_symbol#{entry_schema}'
                         ),
                     ],
                 ),
@@ -128,7 +120,7 @@ MATERIALS = AppEntryPoint(
                     title='Coverage',
                     items=[
                         MenuItemHistogram(
-                            quantity=f'data.materials.n_entries#{entry_schema}'
+                            quantity=f'data.n_entries#{entry_schema}'
                         ),
                     ],
                 ),
@@ -136,13 +128,13 @@ MATERIALS = AppEntryPoint(
                     title='Representative',
                     items=[
                         MenuItemTerms(
-                            quantity=f'data.materials.representative_mode#{entry_schema}'
+                            quantity=f'data.representative_mode#{entry_schema}'
                         ),
                         MenuItemHistogram(
-                            quantity=f'data.materials.n_entries_clustered#{entry_schema}'
+                            quantity=f'data.n_entries_clustered#{entry_schema}'
                         ),
                         MenuItemHistogram(
-                            quantity=f'data.materials.rep_mean_similarity#{entry_schema}'
+                            quantity=f'data.rep_mean_similarity#{entry_schema}'
                         ),
                     ],
                 ),
@@ -164,8 +156,8 @@ MATERIALS = AppEntryPoint(
                 },
                 {
                     'type': 'terms',
-                    'title': 'Most common space groups',
-                    'quantity': f'data.materials.space_group_most_common#{entry_schema}',
+                    'title': 'space groups',
+                    'quantity': f'data.space_group#{entry_schema}',
                     # optional: show top N buckets
                     # "size": 20,
                     # optional: sort by count desc (default in most setups)
@@ -180,8 +172,8 @@ MATERIALS = AppEntryPoint(
                 },
                 {
                     'type': 'terms',
-                    'title': 'Most common prototypes',
-                    'quantity': f'data.materials.prototype_label#{entry_schema}',
+                    'title': 'Prototypes',
+                    'quantity': f'data.prototype_label#{entry_schema}',
                     # "size": 20,
                     # "order": {"_count": "desc"},
                     'layout': {

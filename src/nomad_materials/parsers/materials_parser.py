@@ -61,8 +61,8 @@ class MaterialsParser(MatchingParser):
         self.material_id = kwargs.pop('material_id', None)
         self.representative_pick = kwargs.pop('representative_pick', 'auto')
         self.symmetry_engine = kwargs.pop('symmetry_engine', 'auto')
-        self.compute_consensus = kwargs.pop('compute_consensus', True)
-        self.consensus_max_members = int(kwargs.pop('consensus_max_members', 300))
+        # self.compute_consensus = kwargs.pop('compute_consensus', True)
+        # self.consensus_max_members = int(kwargs.pop('consensus_max_members', 300))
         self.max_listed_entries = int(kwargs.pop('max_listed_entries', 0))
         self.max_materials = int(kwargs.pop('max_materials', 0))
         # everything else that the base MatchingParser understands (the matching
@@ -157,9 +157,8 @@ class MaterialsParser(MatchingParser):
         """Populate one archive with the MaterialsEntry for one material."""
         # Imported lazily so the schema package is only required at parse time
         # (avoids import-order issues when the plugins are loaded).
+        from nomad.datamodel.results import WyckoffSet
         from nomad_materials.schema_packages.materials_schema import (
-            Entry,
-            Materials,
             MaterialsEntry,
         )
 
@@ -187,19 +186,19 @@ class MaterialsParser(MatchingParser):
         # available there, so a per-member histogram would report
         # population-level consensus (dominant_fraction=1, n_prototypes=1)
         # derived from a single structure.
-        dominant_fraction = n_prototypes = sg_counts = None
-        if self.compute_consensus and not is_augmented:
-            sg_counts, dominant_fraction, n_prototypes = self._consensus(
-                member_ids, structs, logger)
-        elif is_augmented and logger is not None:
-            logger.info('augmented db: skipping consensus histogram',
-                        data=dict(material_id=mid,
-                                  population=(int(pop_size)
-                                              if pop_size is not None else None)))
+        # dominant_fraction = n_prototypes = sg_counts = None
+        # if self.compute_consensus and not is_augmented:
+        #     sg_counts, dominant_fraction, n_prototypes = self._consensus(
+        #         member_ids, structs, logger)
+        # elif is_augmented and logger is not None:
+        #     logger.info('augmented db: skipping consensus histogram',
+        #                 data=dict(material_id=mid,
+        #                           population=(int(pop_size)
+        #                                       if pop_size is not None else None)))
 
         # --- build the Materials data section ------------------------------- #
-        materials = Materials()
-        materials.material_key = mid
+        materials = MaterialsEntry()
+        materials.material_id = mid
         materials.name = mid
         materials.formula = Builder.formula_hill(counts)
         materials.elements = sorted(counts)
@@ -252,42 +251,50 @@ class MaterialsParser(MatchingParser):
 
         # symmetry summary (None-safe)
         if sym_block:
-            materials.space_group_most_common = sym_block['space_group_symbol']
-            materials.space_group_number_most_common = sym_block['space_group_number']
-            materials.crystal_system_most_common = sym_block['crystal_system']
-            materials.bravais_lattice_most_common = sym_block['bravais_lattice']
+            materials.space_group = sym_block['space_group_symbol']
+            materials.space_group_number = sym_block['space_group_number']
+            materials.crystal_system = sym_block['crystal_system']
+            materials.bravais_lattice = sym_block['bravais_lattice']
             materials.prototype_label = structure_name
             if topology0 and topology0.get('pearson_symbol'):
                 materials.pearson_symbol = topology0['pearson_symbol']
 
-        # consensus / ambiguity
-        if dominant_fraction is not None:
-            materials.dominant_prototype_fraction = dominant_fraction
-        if n_prototypes is not None:
-            materials.n_prototypes = n_prototypes
-        if sg_counts is not None:
-            materials.prototype_counts = sg_counts
+        # --- Wyckoff positions of the conventional cell --------------------- #
+        # Same shape as results.material.topology[].symmetry.wyckoff_sets,
+        for ws in ((topology0 or {}).get('symmetry') or {}).get('wyckoff_sets') or []:
+            wyckoff = WyckoffSet()
+            wyckoff.wyckoff_letter = ws.get('wyckoff_letter')
+            wyckoff.element = ws.get('element')
+            indices = ws.get('indices')
+            # `indices` is shape ['1..*']: leave it unset rather than empty
+            if indices:
+                wyckoff.indices = [int(i) for i in indices]
+            for free_param in ('x', 'y', 'z'):
+                value = ws.get(free_param)
+                if value is not None:
+                    setattr(wyckoff, free_param, float(value))
+            materials.wyckoff_positions.append(wyckoff)
 
         materials.nomad_gui_url = GUI_BASE + mid
         materials.description = self._describe(
-            mid, materials.n_entries, rep_id, sym_block, n_prototypes)
+            mid, materials.n_entries, rep_id, sym_block)
 
-        # --- assemble the entry --------------------------------------------- #
-        entry = MaterialsEntry()
-        entry.materials = materials
-        # 0 = list all (as documented on the entry point); >0 caps the list.
-        # For augmented dbs member_ids holds only the representative row --
-        # the full population lives in materials.source_entry_ids.
-        listed = (member_ids[:self.max_listed_entries]
-                  if self.max_listed_entries > 0 else member_ids)
-        entry.entries = [Entry(entry_id=e) for e in listed]
+        # # --- assemble the entry --------------------------------------------- #
+        # entry = MaterialsEntry()
+        # entry.materials = materials
+        # # 0 = list all (as documented on the entry point); >0 caps the list.
+        # # For augmented dbs member_ids holds only the representative row --
+        # # the full population lives in materials.source_entry_ids.
+        # listed = (member_ids[:self.max_listed_entries]
+        #           if self.max_listed_entries > 0 else member_ids)
+        # entry.entries = [Entry(entry_id=e) for e in listed]
 
-        # Attach the data section. The schema's own normalize() then creates
-        # archive.results.material (from materials.formula) and builds the
-        # conventional-cell topology from representative_structure -- it runs
-        # later in the lifecycle, where archive.results actually exists, so the
-        # parser deliberately does not touch archive.results here.
-        archive.data = entry
+        # # Attach the data section. The schema's own normalize() then creates
+        # # archive.results.material (from materials.formula) and builds the
+        # # conventional-cell topology from representative_structure -- it runs
+        # # later in the lifecycle, where archive.results actually exists, so the
+        # # parser deliberately does not touch archive.results here.
+        archive.data = materials
 
     # --------------------------------------------------------------------- #
     # helpers
@@ -309,39 +316,39 @@ class MaterialsParser(MatchingParser):
             logger.info('no material_id in .db; grouping all entries as one material')
         return 'all-entries', list(structs.keys())
 
-    def _consensus(self, member_ids, structs, logger):
-        """Per-member space-group histogram -> (counts, dominant_fraction, n_proto).
+    # def _consensus(self, member_ids, structs, logger):
+    #     """Per-member space-group histogram -> (counts, dominant_fraction, n_proto).
 
-        A pragmatic stand-in for prototype clustering when no DBSCAN labels are
-        available: structures sharing a space group are treated as the same
-        "prototype". Capped at ``consensus_max_members`` and fully guarded.
-        """
-        ids = list(member_ids)
-        if len(ids) > self.consensus_max_members:
-            if logger is not None:
-                logger.info('consensus: sampling members', data=dict(
-                    n=len(ids), cap=self.consensus_max_members))
-            step = max(1, len(ids) // self.consensus_max_members)
-            ids = ids[::step][:self.consensus_max_members]
-        sgs = []
-        for e in ids:
-            st = structs.get(e)
-            if st is None:
-                continue
-            sg = Builder.space_group_number(st['numbers'], st['positions'], st['cell'])
-            if sg is not None:
-                sgs.append(sg)
-        if not sgs:
-            return None, None, None
-        c = Counter(sgs)
-        total = sum(c.values())
-        counts = {f'SG{sg}': n for sg, n in
-                  sorted(c.items(), key=lambda kv: kv[1], reverse=True)}
-        dominant_fraction = round(max(c.values()) / total, 4)
-        return counts, dominant_fraction, len(c)
+    #     A pragmatic stand-in for prototype clustering when no DBSCAN labels are
+    #     available: structures sharing a space group are treated as the same
+    #     "prototype". Capped at ``consensus_max_members`` and fully guarded.
+    #     """
+    #     ids = list(member_ids)
+    #     if len(ids) > self.consensus_max_members:
+    #         if logger is not None:
+    #             logger.info('consensus: sampling members', data=dict(
+    #                 n=len(ids), cap=self.consensus_max_members))
+    #         step = max(1, len(ids) // self.consensus_max_members)
+    #         ids = ids[::step][:self.consensus_max_members]
+    #     sgs = []
+    #     for e in ids:
+    #         st = structs.get(e)
+    #         if st is None:
+    #             continue
+    #         sg = Builder.space_group_number(st['numbers'], st['positions'], st['cell'])
+    #         if sg is not None:
+    #             sgs.append(sg)
+    #     if not sgs:
+    #         return None, None, None
+    #     c = Counter(sgs)
+    #     total = sum(c.values())
+    #     counts = {f'SG{sg}': n for sg, n in
+    #               sorted(c.items(), key=lambda kv: kv[1], reverse=True)}
+    #     dominant_fraction = round(max(c.values()) / total, 4)
+    #     return counts, dominant_fraction, len(c)
 
     @staticmethod
-    def _describe(mid, n_entries, rep_id, sym_block, n_prototypes):
+    def _describe(mid, n_entries, rep_id, sym_block):
         bits = [f'Material {mid}: representative of {n_entries} source '
                 f'structure(s) (entry {rep_id}).']
         if sym_block:
@@ -349,7 +356,7 @@ class MaterialsParser(MatchingParser):
                 f"Space group {sym_block.get('space_group_symbol')} "
                 f"({sym_block.get('space_group_number')}), "
                 f"{sym_block.get('crystal_system')}.")
-        if n_prototypes:
-            bits.append(f'{n_prototypes} space-group mode(s) observed across the '
-                        f'population.')
+        # if n_prototypes:
+        #     bits.append(f'{n_prototypes} space-group mode(s) observed across the '
+        #                 f'population.')
         return ' '.join(bits)
