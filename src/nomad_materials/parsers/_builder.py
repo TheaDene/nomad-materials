@@ -90,6 +90,18 @@ def elem_mass_amu(z: int):
     return None
 
 
+# ASE stores the per-row ``data`` dict in the BLOB column, encoded with its own
+# binary format for db version >= 9 and as JSON text for older files. The
+# decoder lives in different modules across ASE versions, hence the chain.
+try:
+    from ase.db.core import bytes_to_object as _bytes_to_object
+except Exception:
+    try:
+        from ase.io.ulm import bytes_to_object as _bytes_to_object
+    except Exception:
+        _bytes_to_object = None
+
+
 _SYM_TO_Z = None
 
 
@@ -132,13 +144,81 @@ def _is_ase_db(cur: sqlite3.Cursor) -> bool:
 # Per-row metadata written by the offline augmentation step (augment_db.py).
 # Present only in pre-augmented dbs (one row per material_id); absent keys
 # simply do not appear in the returned 'augment' dict.
+#
+# NOTE: 'source_entry_ids' used to be listed here, but ASE writes it into the
+# row's ``data`` BLOB, not into text_key_values -- so the lookup never matched
+# and materials.source_entry_ids was silently left empty on every augmented db.
+# It now arrives via _decode_row_data() below, as a real list.
 _AUG_TEXT_KEYS = (
-    'representative_mode', 'dbscan_scope', 'augmented_at', 'source_entry_ids',
+    'representative_mode', 'dbscan_scope', 'augmented_at',
 )
 _AUG_NUM_KEYS = (
     'n_entries', 'n_entries_clustered', 'rep_mean_similarity', 'dbscan_eps',
     'source_n_entries_at_augment',
 )
+
+# Scalar summaries written by add_knn_to_db.py. Matched by prefix rather than
+# by name because the descriptor is part of the key ('knn_elem_mean_sim',
+# 'knn_blind_1_sim', 'knn_elem_samechem_n', ...) and the descriptor set is not
+# fixed. '/' is the LIKE escape char so the literal '_' is not a wildcard.
+_KNN_KEY_LIKE = 'knn/_%'
+
+
+def _decode_row_data(blob, logger=None) -> dict:
+    """Decode one ASE ``systems.data`` BLOB into a dict (``{}`` when absent).
+
+    Never raises: a row whose data cannot be decoded simply contributes no
+    extra keys, which degrades to the previous behaviour rather than failing
+    the whole parse.
+    """
+    if blob is None:
+        return {}
+    try:
+        if isinstance(blob, str):
+            if blob in ('', 'null', '{}'):
+                return {}
+            from ase.io.jsonio import decode as _json_decode
+            return _json_decode(blob) or {}
+        if _bytes_to_object is None:
+            _warn_once(logger, 'nodecoder',
+                       'ASE binary decoder unavailable: row data blobs '
+                       '(source_entry_ids, knn) will not be read.')
+            return {}
+        return _bytes_to_object(bytes(blob)) or {}
+    except Exception as exc:  # noqa: BLE001
+        _warn_once(logger, 'datablob',
+                   f'could not decode an ASE data blob ({exc!r}); '
+                   'source_entry_ids / knn skipped for the affected rows.')
+        return {}
+
+
+def read_db_metadata(db_path: Path, logger=None) -> dict:
+    """Return the file-level ``db.metadata`` dict (``{}`` when absent).
+
+    add_knn_to_db.py writes the kNN provenance (k, metric, species, MBTR
+    config) here once per file rather than on every row, so it has to be read
+    separately from the per-row scan.
+    """
+    try:
+        con = _connect_ro(db_path)
+    except sqlite3.Error:
+        return {}
+    try:
+        row = con.execute(
+            "SELECT value FROM information WHERE name='metadata'").fetchone()
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    if not row or not row[0]:
+        return {}
+    try:
+        import json
+        return json.loads(row[0]) or {}
+    except (ValueError, TypeError) as exc:
+        _warn_once(logger, 'dbmeta',
+                   f'could not decode db.metadata ({exc!r}); ignoring.')
+        return {}
 
 
 def read_material_ids(db_path: Path) -> dict[str, int] | None:
@@ -196,6 +276,10 @@ def read_structures(db_path: Path, logger=None):
         ``augment`` carries the offline selection metadata
         (representative_mode, dbscan_eps, n_entries, ...).
 
+    ``augment`` merges three sources: the scalar key-value tables, the
+    ``knn_*`` scalars written by add_knn_to_db.py, and the decoded per-row
+    ``data`` blob (``source_entry_ids`` and the ``knn`` neighbour lists).
+
     Degrades gracefully: if the file is not an ASE db (or unreadable), a
     warning is logged and ``({}, {})`` is returned instead of raising.
     """
@@ -239,10 +323,21 @@ def read_structures(db_path: Path, logger=None):
             if value is not None:
                 aug[rid][key] = float(value)
 
+        # kNN scalar summaries (both tables: knn_built/knn_descriptors/
+        # knn_<desc>_1 are text, the similarities and counts are numeric).
+        for table in ('text_key_values', 'number_key_values'):
+            for key, value, rid in cur.execute(
+                f"SELECT key,value,id FROM {table} "
+                "WHERE key LIKE ? ESCAPE '/'", (_KNN_KEY_LIKE,),
+            ):
+                if value is not None:
+                    aug[rid][key] = value
+
         structs, mid_to_entries = {}, defaultdict(list)
-        for rid, nat, nums, pos, cell, pbc in cur.execute(
-            'SELECT id,natoms,numbers,positions,cell,pbc FROM systems'
+        for rid, nat, nums, pos, cell, pbc, blob in cur.execute(
+            'SELECT id,natoms,numbers,positions,cell,pbc,data FROM systems'
         ):
+            row_data = _decode_row_data(blob, logger=logger)
             e = eid.get(rid)
             if not e:
                 continue
@@ -258,7 +353,10 @@ def read_structures(db_path: Path, logger=None):
                 ),
                 'natoms': int(nat),
                 'material_id': mid.get(rid, ''),
-                'augment': dict(aug.get(rid, {})),
+                # key-value scalars first, then the decoded data blob, so the
+                # richer list-valued entries (source_entry_ids, knn) win on the
+                # (currently impossible) name clash.
+                'augment': {**aug.get(rid, {}), **row_data},
             }
             m = mid.get(rid)
             if m:

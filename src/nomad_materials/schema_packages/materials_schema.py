@@ -1,6 +1,6 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
 from nomad.atomutils import Formula
-from nomad.datamodel.data import Schema
+from nomad.datamodel.data import ArchiveSection, Schema
 from nomad.datamodel.results import (
     Material,
     Relation,
@@ -15,10 +15,58 @@ import numpy as np
 from ase import Atoms as ASEAtoms
 from matid import SymmetryAnalyzer
 
-from nomad.normalizing.common import nomad_atoms_from_ase_atoms
-from nomad.normalizing.topology import add_system, add_system_info
+from nomad.normalizing.common import cell_from_ase_atoms
+from nomad.normalizing.topology import add_system
 
 m_package = SchemaPackage(name='nomad_materials.schema_packages.materials_schema')
+
+
+class NearestNeighbor(ArchiveSection):
+    """One row of the k-nearest-neighbour table of a material.
+
+    Neighbours are computed offline (add_knn_to_db.py) over the representative
+    structures, as the cosine similarity of MBTR descriptors.
+
+    Note on what "nearest" means here: the default ``elem`` descriptor is
+    element-resolved, so two structures whose element sets are *disjoint* have
+    an inner product of exactly zero and can never appear in each other's
+    lists, however similar their geometry -- diamond Si and zincblende GaAs
+    never become neighbours. Sharing one element is enough to be eligible, so
+    neighbours routinely cross composition; ``same_element_set`` records the
+    stricter case where the element sets are identical.
+    """
+
+    rank = Quantity(
+        type=int,
+        description='Position in the neighbour list; 1 is the most similar.',
+    )
+    descriptor = Quantity(
+        type=str,
+        description='Descriptor the neighbour list was computed with '
+                    "('elem' = element-resolved MBTR, 'blind' = pooled over "
+                    "element tuples, '<desc>_samechem' = restricted to the "
+                    'identical element set).',
+    )
+    entry_id = Quantity(
+        type=str,
+        description='Entry id of the neighbour representative structure.',
+    )
+    material_id = Quantity(
+        type=str,
+        description='Material id of the neighbour. Note this is the id of the '
+                    'neighbouring MaterialsEntry, not of this one.',
+    )
+    similarity = Quantity(
+        type=float,
+        description='Cosine similarity to this material in descriptor space; '
+                    '1 = identical descriptor, 0 = orthogonal.',
+    )
+    same_element_set = Quantity(
+        type=bool,
+        description='Whether the neighbour has exactly the same set of '
+                    'elements as this material.',
+    )
+
 
 class MaterialsEntry(Schema):
     """One entry per material."""
@@ -124,6 +172,63 @@ class MaterialsEntry(Schema):
                     'filtering step.',
     )
 
+    # --- Nearest neighbours (offline kNN over the representatives) ---
+    # The neighbour table itself is a repeating sub-section, which means its
+    # fields are non-scalar and cannot be used for faceting in the app. The
+    # summary scalars below are the facetable projection of it, and describe
+    # the primary descriptor named by knn_descriptor.
+    knn_descriptor = Quantity(
+        type=str,
+        description='Descriptor the summary quantities below refer to '
+                    "(the primary one, normally 'elem').",
+    )
+    knn_k = Quantity(
+        type=int, description='k requested when the neighbour lists were built.'
+    )
+    knn_n_neighbors = Quantity(
+        type=int,
+        description='Neighbours found for the primary descriptor; below knn_k '
+                    'when too few candidates existed. This counts what was '
+                    'computed offline, so it can exceed the number of rows in '
+                    'nearest_neighbors when the parser max_neighbors cap is set.',
+    )
+    knn_built = Quantity(
+        type=str,
+        description='ISO8601 timestamp of when the neighbour lists were built.',
+    )
+    knn_metric = Quantity(
+        type=str, description='Similarity metric used (e.g. cosine).'
+    )
+    knn_nearest_entry_id = Quantity(
+        type=str, description='Entry id of the single most similar neighbour.'
+    )
+    knn_nearest_similarity = Quantity(
+        type=float,
+        description='Similarity to the most similar neighbour. Low values mean '
+                    'this material has no close analogue in the set, even '
+                    'though the list is always filled to k.',
+    )
+    knn_mean_similarity = Quantity(
+        type=float,
+        description='Mean similarity over the stored neighbours.',
+    )
+    knn_chem_fraction = Quantity(
+        type=float,
+        description='Fraction of the stored neighbours sharing the identical '
+                    'element set.',
+    )
+    knn_config = Quantity(
+        type=JSON,
+        description='Descriptor configuration the neighbour lists were built '
+                    'with (MBTR geometry / grid / weighting / species). Kept '
+                    'so the lists stay reproducible.',
+    )
+    nearest_neighbors = SubSection(
+        sub_section=NearestNeighbor.m_def,
+        repeats=True,
+        description='k most similar materials, most similar first.',
+    )
+
     representative_structure = Quantity(
         type=JSON, description='Arbitrary JSON describing a representative structure'
     )
@@ -177,16 +282,18 @@ class MaterialsEntry(Schema):
             label='conventional cell',
             description='The representative conventional cell of the material.',
             system_relation=Relation(type='root'),
-            atoms=nomad_atoms_from_ase_atoms(ase_atoms),
+            n_atoms=len(ase_atoms),
+            cell=cell_from_ase_atoms(ase_atoms),
         )
 
-        # --- register the node + derive formulas, elements, n_atoms,
-        #     elemental_composition and the cell sub-section ---
+        # --- register the node and derive its composition ---
         topology: dict[str, System] = {}
         add_system(conventional, topology)          # sets system_id, registers as root
-        add_system_info(conventional, topology)     # fills formulas / elements / cell / composition
+        Formula(''.join(ase_atoms.get_chemical_symbols())).populate(
+            conventional, descriptive_format='hill'
+        )
 
-        # add_system_info does NOT set these, but the overview expects them:
+        # These are not derived from atom positions, but the overview expects them:
         conventional.structural_type = 'bulk'
         conventional.dimensionality = '3D'
         if self.material_id:

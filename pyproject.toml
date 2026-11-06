@@ -113,7 +113,7 @@ where = ["src"]
 [project.entry-points."nomad.plugin"]
 nomad_materials_app = "nomad_materials.apps:MATERIALS"
 nomad_materials_schema = "nomad_materials.schema_packages:materials_schema_entry_point"
-nomad_materials_parser = "nomad_materials.parsers:materials_parser"
+materials_query_parser = "nomad_materials.parsers:materials_query_parser_entry_point"
 
 [tool.cruft]
 # Avoid updating workflow files, this leads to permissions issues

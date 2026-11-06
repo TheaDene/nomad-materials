@@ -24,7 +24,9 @@ minus the DBSCAN-label step which is not available from a bare ``.db``):
      row per material);
   4. populate the ``Materials`` data section: identity, coverage, the
      ``representative_structure`` JSON, offline augmentation metadata when
-     present, and symmetry-summary fields derived from the representative
+     present, the k-nearest-neighbour table and its facetable summary scalars
+     when the db was processed by ``add_knn_to_db.py``, and symmetry-summary
+     fields derived from the representative
      (space group / crystal system / Bravais / Pearson / prototype).
      For raw dbs a per-member space-group histogram optionally gives the
      consensus / ambiguity fields;
@@ -65,6 +67,9 @@ class MaterialsParser(MatchingParser):
         # self.consensus_max_members = int(kwargs.pop('consensus_max_members', 300))
         self.max_listed_entries = int(kwargs.pop('max_listed_entries', 0))
         self.max_materials = int(kwargs.pop('max_materials', 0))
+        self.knn_descriptor = kwargs.pop('knn_descriptor', 'auto')
+        self.max_neighbors = int(kwargs.pop('max_neighbors', 0))
+        self.store_knn_config = bool(kwargs.pop('store_knn_config', True))
         # everything else that the base MatchingParser understands (the matching
         # regexes, etc.) is forwarded; unknown keys from the entry-point dict are
         # dropped so construction never fails.
@@ -130,6 +135,12 @@ class MaterialsParser(MatchingParser):
                 logger.warning('no structures found in .db; nothing to parse')
             return
 
+        # File-level provenance: add_knn_to_db.py writes the kNN metric,
+        # species list and MBTR config once into db.metadata rather than on
+        # every row, so it is read once here and shared by all children.
+        knn_meta = (Builder.read_db_metadata(
+            Path(mainfile), logger=logger).get('knn') or {})
+
         # --- multi-entry path: one child archive per material_id ----------- #
         # The mainfile/parent archive is deliberately left empty (it is
         # excluded from the Materials app by its filters_locked).
@@ -141,7 +152,8 @@ class MaterialsParser(MatchingParser):
                         logger.warning('child key not found in .db; skipping',
                                        data=dict(material_id=key))
                     continue
-                self._build_entry(child, key, member_ids, structs, logger)
+                self._build_entry(child, key, member_ids, structs, logger,
+                                  knn_meta)
             return
 
         # --- single-entry fallback (no material_id keys in the db, or the
@@ -150,10 +162,11 @@ class MaterialsParser(MatchingParser):
         if logger is not None:
             logger.info('selected material', data=dict(
                 material_id=mid, n_entries=len(member_ids)))
-        self._build_entry(archive, mid, member_ids, structs, logger)
+        self._build_entry(archive, mid, member_ids, structs, logger, knn_meta)
 
     # --------------------------------------------------------------------- #
-    def _build_entry(self, archive, mid, member_ids, structs, logger):
+    def _build_entry(self, archive, mid, member_ids, structs, logger,
+                     knn_meta=None):
         """Populate one archive with the MaterialsEntry for one material."""
         # Imported lazily so the schema package is only required at parse time
         # (avoids import-order issues when the plugins are loaded).
@@ -217,14 +230,20 @@ class MaterialsParser(MatchingParser):
         if not is_augmented:
             materials.source_entry_ids = list(member_ids)
         elif augment.get('source_entry_ids'):
-            try:
-                import json
-                materials.source_entry_ids = json.loads(
-                    augment['source_entry_ids'])
-            except (ValueError, TypeError):
-                if logger is not None:
-                    logger.warning('could not decode source_entry_ids JSON',
-                                   data=dict(material_id=mid))
+            # Arrives from the row's data blob as a real list. Older files that
+            # stored it as a JSON string are still accepted.
+            value = augment['source_entry_ids']
+            if isinstance(value, str):
+                try:
+                    import json
+                    value = json.loads(value)
+                except (ValueError, TypeError):
+                    value = None
+                    if logger is not None:
+                        logger.warning('could not decode source_entry_ids JSON',
+                                       data=dict(material_id=mid))
+            if value is not None:
+                materials.source_entry_ids = [str(e) for e in value]
 
         # offline representative-selection metadata -> schema quantities
         if augment.get('representative_mode'):
@@ -244,6 +263,9 @@ class MaterialsParser(MatchingParser):
         if augment.get('source_n_entries_at_augment') is not None:
             materials.source_n_entries_at_augment = int(
                 augment['source_n_entries_at_augment'])
+
+        # offline kNN -> summary scalars + the neighbour table
+        self._add_knn(materials, augment, knn_meta or {}, mid, logger)
 
         # the JSON the schema's normalize turns into the conventional cell
         materials.representative_structure = Builder.representative_structure(
@@ -299,6 +321,130 @@ class MaterialsParser(MatchingParser):
     # --------------------------------------------------------------------- #
     # helpers
     # --------------------------------------------------------------------- #
+    def _add_knn(self, materials, augment, knn_meta, mid, logger):
+        """Populate the kNN scalars and the nearest_neighbors sub-section.
+
+        Reads three sources, all optional: the per-row ``knn`` blob (the
+        neighbour lists), the flat ``knn_<desc>_*`` scalars, and the file-level
+        ``db.metadata['knn']`` provenance. A db without any of them leaves
+        every quantity unset.
+        """
+        from nomad_materials.schema_packages.materials_schema import (
+            NearestNeighbor,
+        )
+
+        knn = augment.get('knn') or {}
+        if not isinstance(knn, dict):
+            if logger is not None:
+                logger.warning('unexpected knn blob type; skipping',
+                               data=dict(material_id=mid, type=type(knn).__name__))
+            return
+
+        primary = self._primary_descriptor(knn, augment, knn_meta)
+        if primary is None:
+            return
+        materials.knn_descriptor = primary
+
+        # --- file-level provenance ------------------------------------------ #
+        if knn_meta.get('metric'):
+            materials.knn_metric = str(knn_meta['metric'])
+        if knn_meta.get('built'):
+            materials.knn_built = str(knn_meta['built'])
+        if knn_meta.get('k') is not None:
+            materials.knn_k = int(knn_meta['k'])
+        if self.store_knn_config:
+            config = {k: v for k, v in knn_meta.items()
+                      if k in ('mbtr_config', 'species', 'metric')}
+            if config:
+                materials.knn_config = config
+
+        # --- per-row scalars (win over metadata: they are what was written
+        #     for THIS row, metadata describes the run as a whole) ------------ #
+        if augment.get('knn_k') is not None:
+            materials.knn_k = int(augment['knn_k'])
+        if augment.get('knn_built'):
+            materials.knn_built = str(augment['knn_built'])
+        for key, target in (
+            (f'knn_{primary}_1', 'knn_nearest_entry_id'),
+            (f'knn_{primary}_1_sim', 'knn_nearest_similarity'),
+            (f'knn_{primary}_mean_sim', 'knn_mean_similarity'),
+            (f'knn_{primary}_chem_frac', 'knn_chem_fraction'),
+            (f'knn_{primary}_n', 'knn_n_neighbors'),
+        ):
+            value = augment.get(key)
+            if value is None:
+                continue
+            if target == 'knn_nearest_entry_id':
+                setattr(materials, target, str(value))
+            elif target == 'knn_n_neighbors':
+                setattr(materials, target, int(value))
+            else:
+                setattr(materials, target, float(value))
+
+        # --- the neighbour table -------------------------------------------- #
+        # Primary descriptor first so the top of the table is the one the
+        # scalars describe; any further descriptors follow in a stable order.
+        ordered = [primary] + sorted(d for d in knn if d != primary)
+        for descriptor in ordered:
+            blob = knn.get(descriptor) or {}
+            entry_ids = list(blob.get('entry_ids') or [])
+            if not entry_ids:
+                continue
+            similarity = list(blob.get('similarity') or [])
+            material_ids = list(blob.get('material_ids') or [])
+            same_set = list(blob.get('same_element_set') or [])
+            # 'row_ids' is deliberately dropped: those are ase row numbers in
+            # the source .db and mean nothing once the data is in NOMAD.
+
+            n = len(entry_ids)
+            if self.max_neighbors > 0:
+                n = min(n, self.max_neighbors)
+            for rank in range(n):
+                neighbor = NearestNeighbor()
+                neighbor.rank = rank + 1
+                neighbor.descriptor = descriptor
+                neighbor.entry_id = str(entry_ids[rank])
+                if rank < len(material_ids) and material_ids[rank]:
+                    neighbor.material_id = str(material_ids[rank])
+                if rank < len(similarity):
+                    neighbor.similarity = float(similarity[rank])
+                if rank < len(same_set):
+                    neighbor.same_element_set = bool(same_set[rank])
+                materials.nearest_neighbors.append(neighbor)
+
+            # Fall back to deriving the scalars when the flat keys are absent
+            # (a db carrying only the data blob still gets facetable values).
+            if descriptor == primary and materials.knn_n_neighbors is None:
+                materials.knn_n_neighbors = len(entry_ids)
+                if similarity:
+                    materials.knn_nearest_similarity = float(similarity[0])
+                    materials.knn_mean_similarity = float(
+                        sum(similarity) / len(similarity))
+                    materials.knn_nearest_entry_id = str(entry_ids[0])
+                if same_set:
+                    materials.knn_chem_fraction = float(
+                        sum(bool(s) for s in same_set) / len(same_set))
+
+    def _primary_descriptor(self, knn, augment, knn_meta):
+        """Which descriptor the summary scalars describe.
+
+        Configured value if it exists in the data, else 'elem' (the default the
+        offline script writes), else the first available in a stable order.
+        """
+        available = sorted(knn)
+        if not available:
+            available = sorted(
+                d for d in str(augment.get('knn_descriptors', '')).split(',') if d)
+        if not available:
+            available = sorted(knn_meta.get('descriptors') or [])
+        if not available:
+            return None
+        if self.knn_descriptor not in (None, '', 'auto'):
+            if self.knn_descriptor in available:
+                return self.knn_descriptor
+            return available[0]
+        return 'elem' if 'elem' in available else available[0]
+
     def _select_material(self, structs, mid_to_entries, logger):
         """Pick one (material_id, [entry_ids]) to emit."""
         if self.material_id:

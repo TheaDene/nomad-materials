@@ -18,6 +18,11 @@ entry_schema = 'nomad_materials.schema_packages.materials_schema.MaterialsEntry'
 # author/upload/code coverage, is_scan_type, n_entries_after_filter,
 # n_dense_bins, ...) are deliberately left out until a data source exists,
 # so the GUI never shows permanently empty facets.
+#
+# The kNN neighbour table (data.nearest_neighbors) is NOT exposed here: it is a
+# repeating sub-section, so its fields are non-scalar and cannot be faceted --
+# the same constraint that applies to wyckoff_positions.wyckoff_letter. The
+# facetable projection of it is the flat knn_* summary quantities below.
 
 MATERIALS = AppEntryPoint(
     name='Materials',
@@ -82,6 +87,21 @@ MATERIALS = AppEntryPoint(
                 label='repr. similarity',
                 selected=False,
             ),
+            Column(
+                quantity=f'data.knn_nearest_similarity#{entry_schema}',
+                label='nearest neighbour',
+                selected=False,
+            ),
+            Column(
+                quantity=f'data.knn_mean_similarity#{entry_schema}',
+                label='mean neighbour sim.',
+                selected=False,
+            ),
+            Column(
+                quantity=f'data.knn_chem_fraction#{entry_schema}',
+                label='same-chem fraction',
+                selected=False,
+            ),
         ],
         menu=Menu(
             title='Materials',
@@ -138,6 +158,26 @@ MATERIALS = AppEntryPoint(
                         ),
                     ],
                 ),
+                Menu(
+                    title='Neighbours',
+                    items=[
+                        MenuItemTerms(
+                            quantity=f'data.knn_descriptor#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.knn_nearest_similarity#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.knn_mean_similarity#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.knn_chem_fraction#{entry_schema}'
+                        ),
+                        MenuItemHistogram(
+                            quantity=f'data.knn_n_neighbors#{entry_schema}'
+                        ),
+                    ],
+                ),
             ],
         ),
         dashboard={
@@ -182,6 +222,18 @@ MATERIALS = AppEntryPoint(
                         'sm': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 16},
                         'xl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 12, 'x': 0, 'y': 8},
                         'xxl': {'h': 8, 'minH': 6, 'minW': 6, 'w': 13, 'x': 0, 'y': 8},
+                    },
+                },
+                {
+                    'type': 'histogram',
+                    'title': 'Nearest-neighbour similarity',
+                    'quantity': f'data.knn_nearest_similarity#{entry_schema}',
+                    'layout': {
+                        'lg': {'h': 6, 'minH': 4, 'minW': 6, 'w': 12, 'x': 12, 'y': 8},
+                        'md': {'h': 6, 'minH': 4, 'minW': 6, 'w': 12, 'x': 0, 'y': 24},
+                        'sm': {'h': 6, 'minH': 4, 'minW': 6, 'w': 12, 'x': 0, 'y': 24},
+                        'xl': {'h': 6, 'minH': 4, 'minW': 6, 'w': 12, 'x': 12, 'y': 8},
+                        'xxl': {'h': 6, 'minH': 4, 'minW': 11, 'w': 11, 'x': 13, 'y': 8},
                     },
                 },
             ]

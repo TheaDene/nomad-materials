@@ -42,6 +42,28 @@ class MaterialsParserEntryPoint(ParserEntryPoint):
         description="Symmetry/topology backend: 'auto' (MatID then spglib), "
                     "'matid' or 'spglib'.",
     )
+    # --- nearest neighbours (read from a db processed by add_knn_to_db.py) --- #
+    knn_descriptor: str = Field(
+        'auto',
+        description="Which descriptor the facetable kNN summary quantities "
+                    "describe: 'auto' (prefers 'elem'), or an explicit "
+                    "descriptor name such as 'elem', 'blind' or "
+                    "'elem_samechem'. All descriptors present in the db are "
+                    "written to the neighbour table regardless; this only "
+                    "selects which one the scalars summarise.",
+    )
+    max_neighbors: int = Field(
+        0,
+        description='Cap on the number of neighbours listed per descriptor in '
+                    'the nearest_neighbors table. 0 = list all of them.',
+    )
+    store_knn_config: bool = Field(
+        True,
+        description='Copy the descriptor configuration (MBTR settings and '
+                    'species list) from db.metadata into knn_config on every '
+                    'entry. Keeps the neighbour lists reproducible at the cost '
+                    'of duplicating a few kB per entry.',
+    )
     # compute_consensus: bool = Field(
     #     True,
     #     description='Compute a per-member space-group histogram to fill the '
@@ -74,4 +96,43 @@ materials_parser = MaterialsParserEntryPoint(
     mainfile_name_re=r'.*\.db$',
     mainfile_binary_header_re=r'SQLite format 3',
     mainfile_mime_re=r'application/(x-sqlite3|vnd\.sqlite3|octet-stream)',
+)
+
+
+class MaterialsQueryParserEntryPoint(MaterialsParserEntryPoint):
+    """Same options as the .db parser (they control how the entries are
+    filled), plus where the pipeline reads from and caches."""
+
+    api: Optional[str] = Field(
+        None,
+        description='NOMAD API the material entries are read from when the '
+                    'config file does not say (default: central NOMAD).',
+    )
+    cache_dir: Optional[str] = Field(
+        None,
+        description='Keep fetched archives and MBTRs here between reprocessings, '
+                    'so an update only does the work for what changed. Unset = '
+                    'everything is recomputed on every processing.',
+    )
+    species: str = Field(
+        'observed',
+        description="MBTR species list: 'observed', 'all' or a JSON file with a "
+                    "'species' list.",
+    )
+
+    def load(self):
+        from nomad_materials.parsers.materials_query_parser import (
+            MaterialsQueryParser,
+        )
+
+        return MaterialsQueryParser(**self.dict())
+
+
+materials_query_parser_entry_point = MaterialsQueryParserEntryPoint(
+    name='MaterialsQueryParser',
+    description='Reads a *.materials.json (material_ids and a cap per material), '
+                'runs the materials pipeline against NOMAD and emits one Materials '
+                'entry per material_id, with its nearest neighbours.',
+    mainfile_name_re=r'.*\.materials\.json$',
+    mainfile_mime_re=r'(application/json|text/.*)',
 )
