@@ -182,8 +182,9 @@ class PipelineTimer:
                 **{k: v for k, v in f["knn"].items()},
                 **{k: v for k, v in f.get("knn_thread_probe", {}).items()
                    if k not in f["knn"]})
-        out["between_stages"] = {s: stats([v]) for s, v in st.items()
-                                 if s not in grouped}
+        # extra fields of a stage (e.g. n_entries, n_figures) are kept
+        out["between_stages"] = {s: dict(stats([v]), **f.get(s, {}))
+                                 for s, v in st.items() if s not in grouped}
         out["stages_s"] = dict(st)
         out["warnings"] = dict(self.warnings)
         out["n_warnings"] = sum(self.warnings.values())

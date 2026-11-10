@@ -1,6 +1,7 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
 from nomad.atomutils import Formula
 from nomad.datamodel.data import ArchiveSection, Schema
+from nomad.datamodel.metainfo.plot import PlotSection
 from nomad.datamodel.results import (
     Material,
     Relation,
@@ -15,7 +16,8 @@ import numpy as np
 from ase import Atoms as ASEAtoms
 from matid import SymmetryAnalyzer
 
-from nomad.normalizing.common import cell_from_ase_atoms
+from nomad.config import config
+from nomad.normalizing.common import cell_from_ase_atoms, nomad_atoms_from_ase_atoms
 from nomad.normalizing.topology import add_system
 
 m_package = SchemaPackage(name='nomad_materials.schema_packages.materials_schema')
@@ -68,8 +70,15 @@ class NearestNeighbor(ArchiveSection):
     )
 
 
-class MaterialsEntry(Schema):
-    """One entry per material."""
+class MaterialsEntry(PlotSection, Schema):
+    """One entry per material.
+
+    As a PlotSection it has ``figures`` (PlotlyFigure, shown by the NOMAD GUI
+    on the overview page and in the archive browser). The query parser adds
+    the nearest-neighbour ego graph there
+    (data_processing/materials_db/ego_graph.py). PlotSection.normalize only
+    replaces figures when the section defines plotly annotations, which this
+    one does not, so the stored figures are kept."""
 
     material_id = Quantity(type=str)
     formula = Quantity(type=str)
@@ -285,6 +294,17 @@ class MaterialsEntry(Schema):
             n_atoms=len(ase_atoms),
             cell=cell_from_ase_atoms(ase_atoms),
         )
+        # the atoms (lattice_vectors, positions in m; labels; periodic) are what
+        # the GUI structure viewer shows. results.System only defines ``atoms``
+        # when nomad-schema-plugin-run and -simulation-workflow are installed.
+        if 'atoms' in System.m_def.all_properties:
+            conventional.atoms = nomad_atoms_from_ase_atoms(ase_atoms)
+        else:
+            logger.warning(
+                'results.material.topology has no atoms: install '
+                'nomad-schema-plugin-run and nomad-schema-plugin-simulation-workflow '
+                'for the structure viewer'
+            )
 
         # --- register the node and derive its composition ---
         topology: dict[str, System] = {}
@@ -301,7 +321,11 @@ class MaterialsEntry(Schema):
 
         # --- symmetry sub-section (SymmetryNew) ---
         try:
-            symm = SymmetryAnalyzer(ase_atoms)   # optionally symmetry_tol=...
+            # NOMAD's configured tolerance (normalize.symmetry_tolerance, 0.1 A),
+            # as for NOMAD's own topology and the pipeline's MatID cells
+            symm = SymmetryAnalyzer(
+                ase_atoms, symmetry_tol=config.normalize.symmetry_tolerance
+            )
             sym = SymmetryNew()
             sym.symmetry_method = 'MatID'
             sym.space_group_number = int(symm.get_space_group_number())

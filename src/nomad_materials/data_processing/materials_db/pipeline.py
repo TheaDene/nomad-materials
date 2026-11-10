@@ -1,5 +1,5 @@
 """
-The materials pipeline the MaterialsQueryParser runs during processing.
+The materials pipeline the MaterialsParser runs during processing.
 
 For a list of material_ids:
   1. index    NOMAD search index -> entry ids of these materials; at most N
