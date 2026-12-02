@@ -10,12 +10,9 @@ Only candidates with a non-zero dot product are ever considered, so a material
 whose elements share nothing with the rest of the pool gets a short (or empty)
 list, as before.
 
-Two additions for production:
-  * ties are broken by pool position (= sorted material_id), so every run
-    gives the same lists for the same data;
-  * ``knn_update`` refreshes existing lists after materials were added,
-    changed or removed, touching only what can have changed. It returns the
-    same lists as a full recompute (see tests/test_similarity.py).
+Ties are broken by pool position (= sorted material_id), so every run gives
+the same lists for the same data. ``knn_blocked`` gives the same lists with
+the pool cut into blocks of candidates (neighbours.py).
 
 Pre-selection by dot product equals selection by distance only when all rows
 have the same norm. That holds for this descriptor: k2 and k3 are each
@@ -25,7 +22,7 @@ l2-normalised, so every row has |x|^2 = 2. Should that ever change, raise
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Iterable
 
 import numpy as np
 import scipy.sparse as sp
@@ -88,13 +85,6 @@ class Neighbours:
     def k(self) -> int:
         return self.nbr.shape[1]
 
-    def as_dict(self) -> dict[str, list[tuple[str, float, float]]]:
-        out = {}
-        for i, m in enumerate(self.ids):
-            out[str(m)] = [(str(self.nbr[i, j]), float(self.d2[i, j]), float(self.cos[i, j]))
-                           for j in range(self.k) if self.nbr[i, j] != EMPTY]
-        return out
-
     def save(self, path) -> None:
         np.savez(path, ids=self.ids.astype(str), nbr=self.nbr.astype(str),
                  d2=self.d2, cos=self.cos)
@@ -105,9 +95,24 @@ class Neighbours:
         return cls(z["ids"], z["nbr"], z["d2"], z["cos"])
 
 
+def _drop_empty_columns(X: sp.csr_matrix) -> sp.csr_matrix:
+    """X restricted to the columns that hold a value in some row.
+
+    The MBTR layout over all 118 elements is ~76 M columns wide, nearly all
+    of them empty for any real pool; X.T would carry an index pointer per
+    column. Dot products are unchanged, and the remapping keeps the column
+    order, so every sum is accumulated in the same order as before."""
+    cols, inv = np.unique(X.indices, return_inverse=True)
+    if len(cols) == X.shape[1]:
+        return X
+    return sp.csr_matrix((X.data, inv.astype(X.indices.dtype), X.indptr),
+                         shape=(X.shape[0], len(cols)))
+
+
 class Pool:
     """The feature matrix in a fixed row order plus what the kNN needs from
-    it. Rows must be sorted by material id (FeatureStore.load_matrix does)."""
+    it. Rows must be sorted by material id (FeatureStore.load_matrix does).
+    Columns that are empty in every row are dropped (_drop_empty_columns)."""
 
     def __init__(self, X: sp.csr_matrix, ids: Iterable[str], dtype=np.float64):
         self.ids = np.asarray(list(ids), dtype=str)
@@ -115,7 +120,7 @@ class Pool:
             raise ValueError("one id per row")
         if len(self.ids) > 1 and not np.all(self.ids[:-1] < self.ids[1:]):
             raise ValueError("pool ids must be unique and sorted")
-        self.X = X.astype(dtype).tocsr()
+        self.X = _drop_empty_columns(X.astype(dtype).tocsr())
         self.X.sort_indices()
         self.sq = np.asarray(self.X.multiply(self.X).sum(axis=1)).ravel().astype(np.float64)
         self._XT = None
@@ -178,90 +183,197 @@ def knn_all(pool: Pool, k: int, **kw) -> Neighbours:
 
 
 # --------------------------------------------------------------------------- #
-# incremental update
+# blocked kNN: the production path
 # --------------------------------------------------------------------------- #
-def knn_update(pool: Pool, prev: Optional[Neighbours], dirty: Iterable[str],
-               removed: Iterable[str], k: int, *, oversample: int = 0,
-               threads: int = 1, chunk: int = 10_000):
-    """Neighbour lists for the current pool, reusing ``prev`` where possible.
+# Memory model of one block (bytes per non-zero value): while the inverted
+# index is built, the block's rows (CSR: 4 B value + 4 B column), the
+# column-compacted copy and the index (CSR of the transpose) coexist.
+BYTES_PER_BLOCK_NNZ = 24
+# without sparse_dot_topn, scipy builds the complete product matrix of a
+# query batch: fine for tests, not for production pools
+SCIPY_MAX_POOL = 100_000
 
-    pool     current pool (all live materials, new vectors included)
-    prev     lists from the previous run (None -> full recompute)
-    dirty    material ids that are new or whose vector changed
-    removed  material ids no longer in the pool
 
-    A material j that is neither dirty nor removed keeps its old list unless
-      (a) one of its old neighbours is dirty or removed  -> full re-query, or
-      (b) a dirty material is now closer than its k-th  -> merged in.
-    Every other point kept its distance to j, so nothing else can enter j's
-    list: the result equals knn_all(pool, k) (tests/test_similarity.py).
+class SparseDotTopnMissing(RuntimeError):
+    pass
 
-    Returns (neighbours, changed): ``changed`` = materials whose list differs
-    from ``prev`` (ids or similarity) plus all dirty ones; only their entries
-    need rewriting.
-    """
-    n = len(pool.ids)
-    if prev is None or prev.k != k:
-        nb = knn_all(pool, k, oversample=oversample, threads=threads, chunk=chunk)
-        return nb, set(nb.ids.tolist())
 
-    dirty = set(dirty) & set(pool.ids.tolist())
-    gone = dirty | set(removed)
-    prev_row = {m: i for i, m in enumerate(prev.ids.tolist())}
+def has_sparse_dot_topn() -> bool:
+    try:
+        import sparse_dot_topn  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
-    requery = np.zeros(n, dtype=bool)
-    for j, m in enumerate(pool.ids.tolist()):
-        i = prev_row.get(m)
-        if m in dirty or i is None or any(x in gone for x in prev.nbr[i] if x != EMPTY):
-            requery[j] = True
 
-    out_nbr = np.full((n, k), EMPTY, dtype=pool.ids.dtype)
-    out_d2 = np.full((n, k), np.inf)
-    out_cos = np.full((n, k), np.nan)
+class BlockIndex:
+    """Inverted index of one block of candidates: for every column that is
+    non-zero in the block, the candidates that have it (CSR of the
+    transpose), in float32. The block's rows are not kept.
 
-    # (a) full re-query
-    rq = np.flatnonzero(requery)
-    if len(rq):
-        nb = knn_query(pool, rq, k, oversample=oversample, threads=threads, chunk=chunk)
-        out_nbr[rq], out_d2[rq], out_cos[rq] = nb.nbr, nb.d2, nb.cos
+    ``ids`` must be sorted (FeatureStore.plan_blocks delivers them so).
+    Columns that are empty in the whole block are dropped; queries are
+    restricted to the block's columns (``restrict``), which leaves every dot
+    product unchanged."""
 
-    # (b) unaffected rows: old list + candidates among the dirty rows
-    keep_pos = np.flatnonzero(~requery)
-    if len(keep_pos):
-        old = np.array([prev_row[m] for m in pool.ids[keep_pos]], dtype=np.int64)
-        on, od2, ocos = prev.nbr[old], prev.d2[old], prev.cos[old]
-        valid = on != EMPTY
-        rr = np.repeat(np.arange(len(keep_pos)), k)[valid.ravel()]
-        cc = pool.positions(on[valid])
-        d2s, dots = [od2[valid]], [ocos[valid] * np.sqrt(
-            pool.sq[keep_pos[rr]] * pool.sq[cc])]
-        rows, cols = [rr], [cc]
+    def __init__(self, X: sp.csr_matrix, ids: Iterable[str]):
+        self.ids = np.asarray(list(ids), dtype=str)
+        if len(self.ids) != X.shape[0]:
+            raise ValueError("one id per row")
+        if len(self.ids) > 1 and not np.all(self.ids[:-1] < self.ids[1:]):
+            raise ValueError("block ids must be unique and sorted")
+        X = X.tocsr().astype(np.float32)
+        X.sum_duplicates()
+        self.n_features = X.shape[1]
+        self.sq = np.asarray(X.multiply(X).sum(axis=1), dtype=np.float64).ravel()
+        self.cols, inv = np.unique(X.indices, return_inverse=True)
+        Xc = sp.csr_matrix((X.data, inv.astype(np.int32), X.indptr),
+                           shape=(X.shape[0], len(self.cols)))
+        del X
+        self.XT = Xc.T.tocsr()
+        del Xc
+        self.XT.sort_indices()
 
-        dpos = pool.positions(sorted(dirty)) if dirty else np.zeros(0, np.int64)
-        if len(dpos):
-            DT = pool.X[dpos].T.tocsr()           # small: only the dirty rows
-            ntop = k + 1 + oversample
-            for s in range(0, len(keep_pos), chunk):
-                q = keep_pos[s:s + chunk]
-                S = topn_dot(pool.X[q], DT, ntop, threads)
-                r = np.repeat(np.arange(S.shape[0]), np.diff(S.indptr)) + s
-                c = dpos[S.indices]
-                dot = S.data.astype(np.float64)
-                rows.append(r), cols.append(c), dots.append(dot)
-                d2s.append(np.maximum(pool.sq[keep_pos[r]] + pool.sq[c] - 2.0 * dot, 0.0))
-        r = np.concatenate(rows)
-        c = np.concatenate(cols)
-        nb = _assemble(pool, keep_pos, r, c, np.concatenate(d2s), np.concatenate(dots), k)
-        # keep stored values bit-identical where the neighbour did not change
-        out_nbr[keep_pos], out_d2[keep_pos], out_cos[keep_pos] = nb.nbr, nb.d2, nb.cos
+    @property
+    def nnz(self) -> int:
+        return int(self.XT.nnz)
 
-    result = Neighbours(pool.ids.copy(), out_nbr, out_d2, out_cos)
+    def restrict(self, Q: sp.csr_matrix) -> sp.csr_matrix:
+        """Query rows (global columns) -> the block's column space."""
+        Q = Q.tocsr()
+        pos = np.searchsorted(self.cols, Q.indices)
+        pos_c = np.minimum(pos, max(len(self.cols) - 1, 0))
+        keep = (pos < len(self.cols)) & (self.cols[pos_c] == Q.indices) \
+            if len(self.cols) else np.zeros(len(Q.indices), dtype=bool)
+        row_of = np.repeat(np.arange(Q.shape[0]), np.diff(Q.indptr))
+        indptr = np.r_[0, np.cumsum(np.bincount(row_of[keep], minlength=Q.shape[0]))]
+        return sp.csr_matrix((Q.data[keep].astype(np.float32),
+                              pos[keep].astype(np.int32), indptr),
+                             shape=(Q.shape[0], len(self.cols)))
 
-    changed = set(dirty)
-    for j, m in enumerate(result.ids.tolist()):
-        i = prev_row.get(m)
-        if i is None or not np.array_equal(prev.nbr[i], result.nbr[j]) \
-                or not np.allclose(prev.cos[i], result.cos[j], rtol=0, atol=1e-6,
-                                   equal_nan=True):
-            changed.add(m)
-    return result, changed
+
+def _top_k(qids, r, cand, d2, dot, sq_q, sq_c, k) -> Neighbours:
+    """k smallest d2 per query row r (ties: smaller candidate id)."""
+    nq = len(qids)
+    nbr = np.full((nq, k), EMPTY, dtype=qids.dtype if len(qids) else "<U1")
+    D2 = np.full((nq, k), np.inf)
+    COS = np.full((nq, k), np.nan)
+    if len(r):
+        order = np.lexsort((cand, d2, r))
+        r, cand, d2, dot, sq_q, sq_c = (a[order] for a in (r, cand, d2, dot, sq_q, sq_c))
+        start = np.searchsorted(r, r)
+        slot = np.arange(len(r)) - start
+        keep = slot < k
+        r, cand, d2, dot, sq_q, sq_c, slot = (
+            a[keep] for a in (r, cand, d2, dot, sq_q, sq_c, slot))
+        nbr = nbr.astype(np.result_type(nbr.dtype, cand.dtype))
+        nbr[r, slot] = cand
+        D2[r, slot] = d2
+        COS[r, slot] = dot / np.sqrt(sq_q * sq_c)
+    return Neighbours(np.asarray(qids), nbr, D2, COS)
+
+
+def knn_against_block(index: BlockIndex, queries, qids, k: int, *,
+                      oversample: int = 0, threads: int = 1,
+                      query_batch: int = 10_000) -> Neighbours:
+    """The k nearest candidates of ``index`` for every query in ``qids``.
+    ``queries``: CSR rows of the queries (global columns, in ``qids``
+    order), or a function ids -> such rows, called per batch of
+    ``query_batch`` queries (only one batch is in memory at a time). A query
+    that is itself in the block is not its own neighbour. Pre-selection by
+    dot product (ntop = k + 1 + oversample) equals selection by distance
+    because every row has the same norm (module docstring); candidates with
+    exactly equal dot products at the cut can make that selection depend on
+    the blocking, oversample > 0 widens the margin."""
+    qids = np.asarray(list(qids), dtype=str)
+    ntop = k + 1 + oversample
+    R, C, DOT, SQ = [], [], [], []
+    for s in range(0, len(qids), query_batch):
+        if callable(queries):
+            Qb = queries(qids[s:s + query_batch]).tocsr()
+        else:
+            Qb = queries[s:s + query_batch].tocsr()
+        SQ.append(np.asarray(Qb.multiply(Qb).sum(axis=1), dtype=np.float64).ravel())
+        S = topn_dot(index.restrict(Qb), index.XT, ntop, threads)
+        del Qb
+        r = np.repeat(np.arange(S.shape[0]), np.diff(S.indptr)) + s
+        R.append(r)
+        C.append(S.indices.astype(np.int64))
+        DOT.append(S.data.astype(np.float64))
+    sq_q_all = np.concatenate(SQ) if SQ else np.zeros(0)
+    cat = (lambda a, t: np.concatenate(a) if a else np.zeros(0, t))
+    r, c, dot = cat(R, np.int64), cat(C, np.int64), cat(DOT, float)
+    cand = index.ids[c] if len(c) else np.zeros(0, dtype=index.ids.dtype)
+    keep = cand != qids[r]                      # self excluded
+    r, c, cand, dot = r[keep], c[keep], cand[keep], dot[keep]
+    sq_q, sq_c = sq_q_all[r], index.sq[c]
+    d2 = np.maximum(sq_q + sq_c - 2.0 * dot, 0.0)
+    return _top_k(qids, r, cand, d2, dot, sq_q, sq_c, k)
+
+
+def merge_neighbours(parts: list[Neighbours], k: int) -> Neighbours:
+    """Global k nearest from per-block results for the SAME queries in the
+    same order. Exact: the k nearest overall are among the k nearest of the
+    blocks. Ties are broken by candidate id, as within a block."""
+    if not parts:
+        raise ValueError("nothing to merge")
+    qids = parts[0].ids
+    for p in parts[1:]:
+        if not np.array_equal(p.ids, qids):
+            raise ValueError("parts must be for the same queries in the same order")
+    rows, cand, d2, cos = [], [], [], []
+    for p in parts:
+        valid = p.nbr != EMPTY
+        rr = np.nonzero(valid)[0]
+        rows.append(rr)
+        cand.append(p.nbr[valid])
+        d2.append(p.d2[valid])
+        cos.append(p.cos[valid])
+    r = np.concatenate(rows)
+    c = np.concatenate(cand) if cand else np.zeros(0, dtype=str)
+    D2, COS = np.concatenate(d2), np.concatenate(cos)
+    # _top_k computes cos from dot and norms; pass cos through as dot with
+    # unit norms so stored values stay bit-identical
+    ones = np.ones(len(r))
+    return _top_k(qids, r, c, D2, COS, ones, ones, k)
+
+
+def require_topn_backend(n_pool: int):
+    if n_pool > SCIPY_MAX_POOL and not has_sparse_dot_topn():
+        raise SparseDotTopnMissing(
+            f"kNN over {n_pool} materials needs sparse_dot_topn (pip install "
+            "sparse-dot-topn); the scipy fallback builds the full product matrix")
+
+
+def knn_blocked(blocks: Iterable[tuple[np.ndarray, sp.csr_matrix]],
+                query_ids, load_queries, k: int, *, oversample: int = 0,
+                threads: int = 1, query_batch: int = 10_000,
+                on_block=None) -> Neighbours:
+    """Exact kNN of ``query_ids`` against all candidates, one block at a time.
+
+    blocks        iterable of (sorted candidate ids, their rows): the pool,
+                  cut into blocks (one block = everything at once)
+    load_queries  ids -> CSR rows in global columns (the queries' MBTRs);
+                  called per batch of ``query_batch`` queries, so only one
+                  batch is in memory next to a block
+    on_block      optional callback(i, BlockIndex, Neighbours) per block
+                  (timing, writing partial results for a distributed run)
+
+    The result does not depend on how the pool is cut into blocks (up to
+    exact ties at the pre-selection cut, see knn_against_block)."""
+    qids = np.asarray(sorted(set(query_ids)), dtype=str)
+    parts = []
+    for i, (ids, X) in enumerate(blocks):
+        index = BlockIndex(X, ids)
+        del X
+        part = knn_against_block(index, load_queries, qids, k,
+                                 oversample=oversample, threads=threads,
+                                 query_batch=query_batch)
+        if on_block is not None:
+            on_block(i, index, part)
+        parts.append(part)
+        del index
+    if not parts:
+        return _top_k(qids, np.zeros(0, np.int64), np.zeros(0, str), np.zeros(0),
+                      np.zeros(0), np.zeros(0), np.zeros(0), k)
+    return parts[0] if len(parts) == 1 else merge_neighbours(parts, k)

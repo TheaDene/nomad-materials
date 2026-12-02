@@ -10,8 +10,9 @@ Why this shape
     ``generation`` (an increasing integer, e.g. the run start time in ns)
     and, inside one generation, the shard tag.
   * Removed materials get a tombstone record; rejected ones (MBTR filter) get
-    a record with the reason, so the diff step does not retry them forever.
-  * ``compact`` folds everything live into one shard and drops the rest.
+    a record with the reason, so process_materials does not retry them forever.
+  * ``compact`` rewrites everything live into new shards sorted by
+    material_id and drops the old ones.
 
 Layout
   <root>/store.json                     config the rows were computed with
@@ -24,7 +25,6 @@ never leaves a shard that looks finished.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
@@ -38,16 +38,6 @@ import scipy.sparse as sp
 ROW, REJECTED, DELETED = "row", "rejected", "deleted"
 
 
-def entry_set_fingerprint(entry_ids: Iterable[str]) -> str:
-    """Order-independent id of a material's population. Changes whenever an
-    entry is added to or removed from the material."""
-    h = hashlib.sha256()
-    for e in sorted(set(entry_ids)):
-        h.update(e.encode())
-        h.update(b"\0")
-    return h.hexdigest()[:16]
-
-
 @dataclass
 class Record:
     material_id: str
@@ -59,6 +49,7 @@ class Record:
     fingerprint: Optional[str] = None
     elements: list = field(default_factory=list)
     reason: Optional[str] = None
+    nnz: Optional[int] = None       # non-zero values of the row (ROW only)
 
 
 class StoreConfigError(RuntimeError):
@@ -125,7 +116,7 @@ class FeatureStore:
                              entry_id=r.get("entry_id"),
                              fingerprint=r.get("fingerprint"),
                              elements=r.get("elements") or [],
-                             reason=r.get("reason"))
+                             reason=r.get("reason"), nnz=r.get("nnz"))
                 prev = latest.get(rec.material_id)
                 if prev is None or (rec.generation, rec.shard) >= (prev.generation, prev.shard):
                     latest[rec.material_id] = rec
@@ -169,26 +160,90 @@ class FeatureStore:
         X.sort_indices()
         return X
 
+    def row_nnz(self, recs: list[Record]) -> list[int]:
+        """Non-zero values per row; read from the shard files only for rows
+        written before the store recorded them."""
+        missing: dict[str, list[int]] = {}
+        out = []
+        for i, r in enumerate(recs):
+            out.append(r.nnz)
+            if r.nnz is None:
+                missing.setdefault(r.shard, []).append(i)
+        for stem, positions in missing.items():
+            S = sp.load_npz(self.shard_dir / f"{stem}.features.npz").tocsr()
+            counts = np.diff(S.indptr)
+            for i in positions:
+                out[i] = int(counts[recs[i].row])
+        return out
+
+    def plan_blocks(self, block_rows: Optional[int] = None,
+                    max_block_nnz: Optional[int] = None,
+                    state: Optional[dict[str, Record]] = None) -> list[list[Record]]:
+        """The live rows in sorted material_id order, cut into consecutive
+        blocks of at most ``block_rows`` rows and/or ``max_block_nnz``
+        non-zero values. Neither given: one block with everything."""
+        recs = [r for _, r in sorted(self.live(state).items())]
+        if not recs:
+            return []
+        if block_rows is None and max_block_nnz is None:
+            return [recs]
+        nnz = self.row_nnz(recs) if max_block_nnz is not None else None
+        blocks, cur, cur_nnz = [], [], 0
+        for i, r in enumerate(recs):
+            n = nnz[i] if nnz is not None else 0
+            full = ((block_rows is not None and len(cur) >= block_rows)
+                    or (max_block_nnz is not None and cur and cur_nnz + n > max_block_nnz))
+            if full:
+                blocks.append(cur)
+                cur, cur_nnz = [], 0
+            cur.append(r)
+            cur_nnz += n
+        blocks.append(cur)
+        return blocks
+
     # ------------------------------------------------------------------ #
-    def compact(self, generation: int, keep: Optional[Iterable[str]] = None) -> str:
-        """Fold all live rows and rejections into one new shard and delete
-        every older shard. Tombstones are dropped: after compaction a removed
-        material is simply absent. With ``keep``, only those materials survive
-        (the cache is pruned to what the last run actually used).
+    def compact(self, generation: int, keep: Optional[Iterable[str]] = None,
+                rows_per_shard: Optional[int] = None,
+                blocks: Optional[list[list[str]]] = None) -> str:
+        """Fold all live rows and rejections into new shards, sorted by
+        material_id, and delete every older shard. Tombstones are dropped:
+        after compaction a removed material is simply absent. With ``keep``,
+        only those materials survive (the cache is pruned to what the last
+        run actually used). ``rows_per_shard`` = the kNN block size, or
+        ``blocks`` = the kNN blocks themselves (lists of material_ids, as
+        plan_blocks returns them): each block is then one shard and is read
+        from one file. Neither: one shard (all rows in memory at once).
 
         ``generation`` must be newer than every existing shard, so the
         compacted records win if a crash leaves old shards behind. Old shards
-        are removed only after the new one is complete."""
+        are removed only after the new ones are complete. Must not run while
+        other processes write to the store."""
         st = self.state()
         if keep is not None:
             keep = set(keep)
             st = {m: r for m, r in st.items() if m in keep}
-        X, recs = self.load_matrix(state=st)
         old = self._shards()
+        if blocks is not None:
+            live = self.live(st)
+            parts = [[live[m] for m in sorted(b) if m in live] for b in blocks]
+            parts = [p for p in parts if p]
+            covered = {r.material_id for p in parts for r in p}
+            rest = [r for m, r in sorted(live.items()) if m not in covered]
+            if rest:
+                parts.append(rest)               # rows outside every block
+        else:
+            parts = self.plan_blocks(block_rows=rows_per_shard or 50_000, state=st)
+        one_shard_per_part = blocks is not None or rows_per_shard is not None
+        # part by part: peak memory is one output shard plus its sources
         with self.writer(generation, "compact", flush_every=10**12) as w:
-            for i, r in enumerate(recs):
-                w.add_row(r.material_id, X[i], entry_id=r.entry_id,
-                          fingerprint=r.fingerprint, elements=r.elements)
+            for part in parts:
+                X = self.load_records(part)
+                for i, r in enumerate(part):
+                    w.add_row(r.material_id, X[i], entry_id=r.entry_id,
+                              fingerprint=r.fingerprint, elements=r.elements)
+                del X
+                if one_shard_per_part:
+                    w.flush()
             for r in st.values():
                 if r.kind == REJECTED:
                     w.add_rejected(r.material_id, r.reason, entry_id=r.entry_id,
@@ -231,7 +286,8 @@ class ShardWriter:
             raise ValueError(f"row shape {row.shape}, expected (1, {self.store.n_features})")
         self._records.append({"material_id": material_id, "kind": ROW,
                               "row": len(self._rows), "entry_id": entry_id,
-                              "fingerprint": fingerprint, "elements": list(elements)})
+                              "fingerprint": fingerprint, "elements": list(elements),
+                              "nnz": int(row.nnz)})
         self._rows.append(row)
         if len(self._rows) >= self.flush_every:
             self.flush()

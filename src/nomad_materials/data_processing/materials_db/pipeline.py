@@ -1,41 +1,51 @@
 """
-The materials pipeline the MaterialsParser runs during processing.
+Step 1 of the materials pipeline (layout.py): process_materials, per
+material and independent of all other materials.
 
 For a list of material_ids:
-  1. index    NOMAD search index -> entry ids of these materials; at most N
-              per material (the N smallest entry ids: a reproducible sample)
+  1. index    search index -> entry ids of these materials; at most N per
+              material (the N smallest entry ids: a reproducible sample).
+              Materials whose stored record was computed from the same
+              sample and settings are skipped from here on
   2. fetch    archives of those entries: conventional cell per entry (NOMAD's,
               else MatID from the representative run.system), symmetry,
               formula (nomad_data.ARCHIVE_REQUIRED)
   3. select   representative per material (representative.py: DBSCAN on the
               conventional-cell parameters, as analyze_material_similarity.py)
-  4. mbtr     one structure at a time
-  5. knn      k nearest neighbours among the materials of this run
-  6. rows     one row per material, in the format of an augmented materials
-              .db (see rows.py), which the parser turns into entries
+              and its symmetry analysis -> material record (records.py)
+  4. mbtr     of every representative, one structure at a time, into the
+              feature store (store.py); rows are checked for |x|^2
 
-With a persistent ``work`` directory, fetched archives and MBTRs are kept, so
-reprocessing only fetches new entries and computes MBTRs for representatives
-that changed.
+Steps 2 and 3 of the pipeline (kNN, entries) are neighbours.py and
+entries.py. ``run_pipeline`` runs steps 1 and 2 and returns one row per
+material (rows.py), for scripts and tests.
+
+With a persistent ``work`` directory, fetched archives are kept, so
+reprocessing only fetches new entries. Records and MBTRs live under the root
+(layout.MaterialsRoot); pointing every run at the same root makes them
+shared. The feature store is keyed by the descriptor config hash, which
+includes the species list ('all' by default; 'observed' is not allowed,
+since it would differ between runs).
 """
 from __future__ import annotations
 
 import hashlib
 import heapq
 import json
-import os
 import time
+import uuid
 from collections import defaultdict
+
+import numpy as np
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .knn import Pool, knn_all
+from .layout import KNN_K
 from .nomad_data import (archive_material_id, parse_hit, parse_system_hit,
                          representative_structure_json, unusable_reason)
 from .representative import select_representative
-from .rows import db_rows, knn_metadata
 from .store import REJECTED, ROW, FeatureStore
-from .timing import PipelineTimer, knn_thread_info, os_thread_count
+from .timing import PipelineTimer
 
 
 # --------------------------------------------------------------------------- #
@@ -84,7 +94,6 @@ SYSTEM_NOT_FETCHED = NO_NOMAD_CELL + "run.system not fetched"
 NOT_RETURNED = "not returned by NOMAD"
 NO_MATERIAL_ID = "no material_id in results"   # skip reason before grouping by query
 ARCHIVE_ID_UNKNOWN = "?"
-CELL_SOURCES = ("nomad", "matid")
 
 
 def cell_source(r: dict) -> str | None:
@@ -296,13 +305,16 @@ def structure_key(entry: dict) -> str:
 
 
 class EntryMBTR:
-    """MBTRCalculator applied to a fetched entry (its conventional cell)."""
+    """MBTRCalculator applied to a fetched entry (its conventional cell).
+    ``row_sq_norm``: |x|^2 of every row (k2 and k3 each l2-normalised), the
+    equal-norm property the kNN's exactness rests on (knn.py)."""
 
     def __init__(self, species):
         from .mbtr import MBTRCalculator
         self.calc = MBTRCalculator(species)
         self.species, self.hash = self.calc.species, self.calc.hash
         self.n_features, self.mbtr_config = self.calc.n_features, self.calc.mbtr_config
+        self.row_sq_norm = 2.0 if self.mbtr_config["normalization"] == "l2" else None
 
     def describe(self, entry):
         from .mbtr import atoms_from_representative_structure
@@ -319,6 +331,20 @@ def resolve_species(spec: str, reps: dict) -> list[str]:
         from ase.data import chemical_symbols
         return list(chemical_symbols[1:119])
     return json.loads(Path(spec).read_text())["species"]
+
+
+NORM_TOLERANCE = 1e-4
+
+
+def row_sq_norm(row) -> float:
+    return float(np.dot(row.data.astype(np.float64), row.data.astype(np.float64)))
+
+
+def norm_ok(row, calc) -> bool:
+    """|x|^2 of a new row matches calc.row_sq_norm (if the calculator states
+    one): every row must have the same norm for the kNN to be exact."""
+    expected = getattr(calc, "row_sq_norm", None)
+    return expected is None or abs(row_sq_norm(row) - expected) <= NORM_TOLERANCE
 
 
 def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
@@ -345,7 +371,9 @@ def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
     cache = {} if force else store.state()
     with_vec, rejected, n_new = [], {}, 0
     n = {"computed": 0, "reused": 0, "failed": 0, "failed_cached": 0}
-    with store.writer(time.time_ns() // 1000, "run", flush_every=50) as w:
+    # unique tag: runs of other files may write to a shared store at the same time
+    tag = f"run-{uuid.uuid4().hex[:12]}"
+    with store.writer(time.time_ns() // 1000, tag, flush_every=50) as w:
         for mid in sorted(reps):
             rep = reps[mid]
             key = structure_key(rep.entry)
@@ -364,6 +392,12 @@ def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
                     t["ok"] = res.row is not None
                 n_new += 1
                 ok, reason = res.row is not None, res.reason
+                if ok and not norm_ok(res.row, calc):
+                    # not cached (FAILED_PREFIX): a code problem, not a
+                    # property of the structure
+                    ok, reason = False, (f"{FAILED_PREFIX}: |x|^2 = "
+                                         f"{row_sq_norm(res.row):.6g}, expected "
+                                         f"{calc.row_sq_norm}")
                 if ok:
                     w.add_row(mid, res.row, entry_id=rep.entry_id, fingerprint=key,
                               elements=rep.entry["elements"])
@@ -461,7 +495,8 @@ def _check_material_ids(sample: dict, archive_ids: dict, cache: Path, client, ti
     from .material_ids import computed_material_ids
 
     queried = {e: m for m, es in sample.items() for e in es}
-    without = sorted(e for e, a in archive_ids.items() if a is None)
+    without = sorted((e for e, a in archive_ids.items() if a is None),
+                     key=lambda e: (queried.get(e, ""), e))   # by material
     computed = {}
     fetch = getattr(client, "fetch_representative_systems", None)
     if without and fetch is not None:
@@ -502,42 +537,81 @@ def _check_material_ids(sample: dict, archive_ids: dict, cache: Path, client, ti
 
 
 # --------------------------------------------------------------------------- #
-def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict = None,
-                 max_per_material: int = 200, k: int = 5, species: str = "observed",
-                 min_samples: int = 10, make_calc: Callable = EntryMBTR, source: str = "",
-                 log=print, warn=None, timer: PipelineTimer = None,
-                 force_recompute: bool = False):
-    """Returns (rows, metadata, report). ``rows`` is empty when none of the
-    materials has a usable entry. ``timer`` (timing.PipelineTimer) receives
-    the stage and per-item timings; the stages below are sequential.
-    ``force_recompute`` computes every MBTR again instead of reusing stored
-    rows (fetched archives are still reused)."""
+def process_materials(client, material_ids: Iterable[str], root, settings=None, *,
+                      work: Path | None = None, make_calc: Callable = EntryMBTR,
+                      source: str = "", log=print, warn=None,
+                      timer: PipelineTimer = None) -> dict:
+    """Step 1 of 3 (see layout.py): per material, independent of all other
+    materials, so any subset can run in parallel with any other.
+
+    For each material_id: its entries (index), a sample of at most
+    ``max_per_material`` of them (fetch), the representative, its symmetry
+    -> a record in ``root``'s records store; the representative's MBTR -> a
+    row in the feature store. A material whose stored record was computed
+    from the same sampled entries and settings (records.fingerprint) is not
+    fetched again (only its n_entries is updated if NOMAD has more entries
+    now); its MBTR is computed only if the feature store has none.
+
+    client    a MaterialsDataSource (local folder, API, NOMAD storage)
+    root      layout.MaterialsRoot or a directory
+    work      directory for the fetched-archive cache (entries.jsonl);
+              default: a temporary one
+    Returns the report (counts, problems, ``descriptor_hash``)."""
+    import tempfile
+
+    from .jsonstore import new_generation, new_tag
+    from .layout import MaterialsRoot, MaterialsSettings
+    from .records import fingerprint, make_record, representative_from_record
+
+    settings = settings or MaterialsSettings()
+    root = root if isinstance(root, MaterialsRoot) else MaterialsRoot(root)
     warn = warn or log
     timer = timer or PipelineTimer()
+    if settings.species == "observed":
+        raise ValueError("species 'observed' depends on the materials of a run: "
+                         "use 'all' or a species file")
+    if work is None:
+        with tempfile.TemporaryDirectory(prefix="nomad-materials-") as tmp:
+            return process_materials(client, material_ids, root, settings,
+                                     work=Path(tmp), make_calc=make_calc,
+                                     source=source, log=log, warn=warn, timer=timer)
     t0 = time.perf_counter()
     with timer.stage("prepare"):
         work = Path(work)
         work.mkdir(parents=True, exist_ok=True)
         ids = sorted(set(material_ids))
-        scan = {**(query or {}), "results.material.material_id": {"any": ids}}
+        scan = {**(settings.query or {}), "results.material.material_id": {"any": ids}}
+        records_store = root.records
 
     # 1. index: one paginated scan for all material_ids
     with timer.stage("query_index", n_material_ids=len(ids)) as t:
         n0 = _n_requests(client)
-        sample, totals = sample_index(client.iter_index(scan), max_per_material)
+        sample, totals = sample_index(client.iter_index(scan), settings.max_per_material)
         t.update(n_requests=_n_requests(client) - n0, n_hits=sum(totals.values()))
     index_s = timer.stages["query_index"]
     sample = {m: v for m, v in sample.items() if m in set(ids)}
-    entry_ids = sorted(e for es in sample.values() for e in es)
+
+    # unchanged materials: same sampled entries and settings as their record
+    with timer.stage("records_check") as t:
+        stored = records_store.get_many(sample)
+        fps = {m: fingerprint(es, settings) for m, es in sample.items()}
+        unchanged = {m for m, r in stored.items()
+                     if not settings.force_recompute and r.get("fingerprint") == fps[m]}
+        t.update(n_unchanged=len(unchanged), n_stored=len(stored))
+    todo = {m: es for m, es in sample.items() if m not in unchanged}
+    # material by material: sources that store a material's entries together
+    # (the local download, NOMAD per material) read each part only once
+    entry_ids = [e for m in sorted(todo) for e in sorted(todo[m])]
     log(f"{sum(totals.get(m, 0) for m in sample)} entries in NOMAD for "
-        f"{len(sample)}/{len(ids)} material_ids, {len(entry_ids)} used")
+        f"{len(sample)}/{len(ids)} material_ids; {len(unchanged)} unchanged, "
+        f"{len(entry_ids)} entries of {len(todo)} materials to fetch")
 
     # 2. fetch: archives in batches (cache in work/entries.jsonl)
     calls: list = []
     with timer.stage("query_fetch", n_entries_sampled=len(entry_ids)) as t:
         n0 = _n_requests(client)
         fstats: dict = {}
-        records, missing = fetch_entries(
+        fetched, missing = fetch_entries(
             _timed_fetch(client.fetch_archives, client, "archive", calls), entry_ids,
             work / "entries.jsonl", log=log,
             fetch_system=_timed_fetch(getattr(client, "fetch_systems", None), client,
@@ -557,7 +631,7 @@ def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict
     with timer.stage("query_material_id_check") as t:
         n0 = _n_requests(client)
         t.update(_check_material_ids(
-            sample, archive_ids, work / "material_ids.jsonl", client, timer, log))
+            todo, archive_ids, work / "material_ids.jsonl", client, timer, log))
         t["n_requests"] = _n_requests(client) - n0
 
     with timer.stage("group_entries"):
@@ -565,9 +639,9 @@ def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict
         # archive can disagree (stale index); its id is kept per entry as
         # archive_material_id, see _check_material_ids
         groups = defaultdict(list)
-        for m, es in sample.items():
+        for m, es in todo.items():
             for e in es:
-                r = records.get(e)
+                r = fetched.get(e)
                 if r is not None:
                     groups[m].append(dict(r, material_id=m,
                                           archive_material_id=r.get("material_id"),
@@ -582,74 +656,111 @@ def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict
                      for r, n in sorted(missing.items(), key=lambda kv: -kv[1])))
 
     with timer.stage("query_accounting") as t:
-        t.update(_record_query_timings(timer, ids, sample, totals, groups, calls,
+        t.update(_record_query_timings(timer, ids, todo, totals, groups, calls,
                                        index_s))
 
-    # 3. representative per material
+    # 3. representative + symmetry -> record, per material
+    built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    reps = {}
     with timer.stage("representative", n_materials=len(groups)):
-        reps = {}
+        sel = defaultdict(int)
         for i, (m, es) in enumerate(sorted(groups.items())):
             # first call imports scipy/sklearn: kept out of the statistics
             with timer.item("representative", material_id=m, n_structures=len(es),
                             warmup=i == 0):
-                reps[m] = select_representative(m, es, min_samples=min_samples)
-        sel = defaultdict(int)
-        for r in reps.values():
+                reps[m] = select_representative(m, es,
+                                                min_samples=settings.min_samples)
+            r = reps[m]
             sel[r.stats["selection"]] += 1
             sel["ties_broken"] += r.stats.get("n_tied", 1) > 1
             sel["dbscan_degenerate"] += bool(r.stats.get("dbscan_degenerate"))
             sel["rep_cell_" + str(r.entry.get("conventional_source"))] += 1
         timer.counts["representative"] = dict(sel)
-    report = {"n_material_ids": len(ids), "n_materials": len(reps),
-              "n_entries_in_nomad": sum(totals.get(m, 0) for m in sample),
-              "n_entries_sampled": len(entry_ids),
-              "n_entries_used": sum(len(es) for es in groups.values()),
-              "entries_not_used": missing}
-    if not reps:
-        return [], None, report
+    with timer.stage("records", n_materials=len(reps)) as t:
+        new_records = {}
+        for i, (m, rep) in enumerate(sorted(reps.items())):
+            with timer.item("symmetry", material_id=m, warmup=i == 0):
+                new_records[m] = make_record(
+                    rep, totals.get(m, 0), fps[m], engine=settings.symmetry_engine,
+                    source=source, built_at=built_at, warn=warn)
+        # unchanged materials: only n_entries can have changed
+        n_updated = 0
+        for m in unchanged:
+            total = max(int(totals.get(m, 0)), stored[m]["n_entries_sampled"])
+            if stored[m]["n_entries"] != total:
+                new_records[m] = dict(stored[m], n_entries=total,
+                                      source_n_entries_at_augment=total)
+                n_updated += 1
+        records_store.put_many((new_records[m] for m in sorted(new_records)),
+                               generation=new_generation(), tag=new_tag())
+        t.update(n_written=len(new_records), n_n_entries_updated=n_updated)
 
-    # 4. mbtr
+    all_records = {**{m: stored[m] for m in unchanged}, **new_records}
+    report = {"n_material_ids": len(ids), "n_materials": len(all_records),
+              "n_unchanged": len(unchanged), "n_records_written": len(new_records),
+              "n_entries_in_nomad": sum(totals.get(m, 0) for m in sample),
+              "n_entries_sampled": sum(len(es) for es in sample.values()),
+              "n_entries_fetched": len(entry_ids),
+              "n_entries_used": (sum(len(es) for es in groups.values())
+                                 + sum(len(stored[m]["source_entry_ids"])
+                                       for m in unchanged)),
+              "entries_not_used": missing,
+              "no_usable_entries": sorted(set(ids) - set(all_records))}
+    if not all_records:
+        return report
+
+    # 4. mbtr of every representative (unchanged ones only if missing)
     with timer.stage("mbtr_setup") as t:      # dscribe import + descriptor setup
-        calc = make_calc(resolve_species(species, reps))
-        from .mbtr import DESCRIPTOR_VERSION, dscribe_version
-        store = FeatureStore(work / f"mbtr-{calc.hash}", calc.hash, calc.n_features,
-                             info={"species": calc.species,
-                                   "mbtr_config": calc.mbtr_config,
-                                   "descriptor_version": DESCRIPTOR_VERSION,
-                                   "dscribe": dscribe_version()})
+        calc = make_calc(resolve_species(settings.species, {}))
+        store = root.features(calc)
         t.update(n_species=len(calc.species), n_features=calc.n_features)
-    with timer.stage("mbtr", n_representatives=len(reps)) as t:
+    all_reps = {m: representative_from_record(r) for m, r in all_records.items()}
+    with timer.stage("mbtr", n_representatives=len(all_reps)) as t:
         n_items = len(timer.items["mbtr"])
-        with_vec, rejected, n_new = describe_all(reps, calc, store, log=log, warn=warn,
-                                                 timer=timer, force=force_recompute)
+        with_vec, rejected, n_new = describe_all(all_reps, calc, store, log=log,
+                                                 warn=warn, timer=timer,
+                                                 force=settings.force_recompute)
         t.update(timer.counts["mbtr"],
                  compute_s=sum(r["duration_s"] for r in timer.items["mbtr"][n_items:]))
+    report.update(n_mbtr_computed=n_new, n_without_mbtr=len(rejected),
+                  mbtr_problems={m: str(r) for m, r in rejected.items()},
+                  with_mbtr=sorted(with_vec), descriptor_hash=calc.hash,
+                  feature_store=str(store.root),
+                  seconds=round(time.perf_counter() - t0, 1))
+    return report
 
-    # 5. knn
-    neighbours = {}
-    if len(with_vec) > 1:
-        with timer.stage("knn_matrix") as t:
-            X, _ = store.load_matrix(sorted(with_vec))
-            pool = Pool(X, sorted(with_vec))
-            t.update(shape=list(X.shape), nnz=int(X.nnz))
-        threads = os.cpu_count() or 1
-        os_threads_before = os_thread_count()
-        with timer.stage("knn", k=k, shape=list(X.shape), nnz=int(X.nnz),
-                         n_threads_passed=threads):
-            neighbours = knn_all(pool, k, threads=threads).as_dict()
-        with timer.stage("knn_thread_probe") as t:
-            t.update(knn_thread_info(threads), os_threads_before_knn=os_threads_before,
-                     os_threads_after_knn=os_thread_count())
 
-    # 6. rows
-    with timer.stage("rows"):
-        built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        rep_info = {m: (r.entry_id, r.entry["elements"]) for m, r in reps.items()}
-        rows = db_rows(reps, neighbours, rep_info, totals, built_at)
-        meta = knn_metadata(k, calc, built_at, {"source": source, "query": query or {},
-                                                "max_per_material": max_per_material})
-        report.update(n_mbtr_computed=n_new, n_without_mbtr=len(rejected),
-                      mbtr_problems={m: str(r) for m, r in rejected.items()},
-                      n_with_neighbours=sum(1 for v in neighbours.values() if v),
-                      seconds=round(time.perf_counter() - t0, 1))
-    return rows, meta, report
+def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict = None,
+                 max_per_material: int = 200, k: int = KNN_K, species: str = "all",
+                 min_samples: int = 10, make_calc: Callable = EntryMBTR, source: str = "",
+                 log=print, warn=None, timer: PipelineTimer = None,
+                 force_recompute: bool = False, store_dir: Path = None):
+    """process_materials + compute_neighbours for ``material_ids`` in one
+    call, with the result as one row per material (rows.py). Kept for
+    scripts and tests; the parser uses the three
+    functions directly. ``store_dir``: the root (default ``work``).
+    Returns (rows, metadata, report)."""
+    from .layout import MaterialsRoot, MaterialsSettings
+    from .neighbours import compute_neighbours
+    from .rows import record_rows
+
+    settings = MaterialsSettings(max_per_material=max_per_material, query=query or {},
+                                 min_samples=min_samples, species=species, k=k,
+                                 force_recompute=force_recompute)
+    root = MaterialsRoot(store_dir or work)
+    report = process_materials(client, material_ids, root, settings, work=Path(work),
+                               make_calc=make_calc, source=source, log=log, warn=warn,
+                               timer=timer)
+    if not report["n_materials"]:
+        return [], None, report
+    nb_report = compute_neighbours(root, settings, query_ids=report["with_mbtr"],
+                                   make_calc=make_calc, log=log, timer=timer)
+    records = root.records.get_many(set(material_ids))
+    neighbours = root.neighbours(report["descriptor_hash"]).get_many(records)
+    others = {m for n in neighbours.values() for m, _, _ in n["neighbours"]}
+    rows = record_rows(records, neighbours,
+                       root.records.get_many(others - set(records)))
+    report.update(n_with_neighbours=sum(1 for n in neighbours.values()
+                                        if n["neighbours"]),
+                  n_materials_in_store=nb_report["n_pool"])
+    return rows, {"knn": root.knn_meta(report["descriptor_hash"])}, report

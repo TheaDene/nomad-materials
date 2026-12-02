@@ -31,7 +31,7 @@ STAGE_GROUPS = {
               "query_accounting"),
     "representative": ("representative",),
     "mbtr": ("mbtr_setup", "mbtr"),
-    "knn": ("knn_matrix", "knn", "knn_thread_probe"),
+    "knn": ("knn_plan", "knn", "knn_thread_probe", "knn_write"),
 }
 
 
@@ -178,8 +178,11 @@ class PipelineTimer:
                 per_structure=self.item_stats("mbtr"))
         if "knn" in st:
             out["knn"] = dict(
-                stats([st["knn"]]), matrix_build_s=st.get("knn_matrix"),
+                stats([st["knn"]]), plan_s=st.get("knn_plan"),
+                write_s=st.get("knn_write"),
                 **{k: v for k, v in f["knn"].items()},
+                **{f"plan_{k}": v for k, v in f.get("knn_plan", {}).items()},
+                blocks=self.counts.get("knn_blocks"),
                 **{k: v for k, v in f.get("knn_thread_probe", {}).items()
                    if k not in f["knn"]})
         # extra fields of a stage (e.g. n_entries, n_figures) are kept

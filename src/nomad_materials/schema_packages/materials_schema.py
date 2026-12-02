@@ -10,7 +10,7 @@ from nomad.datamodel.results import (
     System,
     WyckoffSet,
 )
-from nomad.metainfo import JSON, Quantity, SchemaPackage, SubSection
+from nomad.metainfo import JSON, MEnum, Quantity, SchemaPackage, SubSection
 
 import numpy as np
 from ase import Atoms as ASEAtoms
@@ -26,8 +26,9 @@ m_package = SchemaPackage(name='nomad_materials.schema_packages.materials_schema
 class NearestNeighbor(ArchiveSection):
     """One row of the k-nearest-neighbour table of a material.
 
-    Neighbours are computed offline (add_knn_to_db.py) over the representative
-    structures, as the cosine similarity of MBTR descriptors.
+    Neighbours are computed by the materials parser
+    (data_processing/materials_db/neighbours.py) over the representative
+    structures of all materials, as the cosine similarity of MBTR descriptors.
 
     Note on what "nearest" means here: the default ``elem`` descriptor is
     element-resolved, so two structures whose element sets are *disjoint* have
@@ -45,9 +46,7 @@ class NearestNeighbor(ArchiveSection):
     descriptor = Quantity(
         type=str,
         description='Descriptor the neighbour list was computed with '
-                    "('elem' = element-resolved MBTR, 'blind' = pooled over "
-                    "element tuples, '<desc>_samechem' = restricted to the "
-                    'identical element set).',
+                    "('elem' = element-resolved MBTR).",
     )
     entry_id = Quantity(
         type=str,
@@ -68,6 +67,35 @@ class NearestNeighbor(ArchiveSection):
         description='Whether the neighbour has exactly the same set of '
                     'elements as this material.',
     )
+
+
+class MaterialsWyckoffSet(WyckoffSet):
+    """One Wyckoff set of the representative conventional cell.
+
+    ``x``/``y``/``z`` (inherited) are the free Wyckoff parameters and stay
+    empty where symmetry fixes the site; ``coordinates`` and ``position``
+    give the site itself either way. Everything is in the setting MatID
+    (spglib) standardises to, i.e. origin choice 1 for the space groups with
+    two origin choices (diamond Si 8a: the orbit of 0, 0, 0, not the
+    1/8, 1/8, 1/8 of origin choice 2).
+    """
+
+    label = Quantity(
+        type=str, description='Multiplicity and Wyckoff letter, e.g. 8a.')
+    multiplicity = Quantity(
+        type=np.int32,
+        description='Number of equivalent sites in the conventional cell.')
+    site_symmetry = Quantity(
+        type=str,
+        description="Oriented site-symmetry symbol, e.g. 'm-3m' or '3m.'.")
+    coordinates = Quantity(
+        type=str,
+        description="Representative coordinate triplet of the Wyckoff "
+                    "position, e.g. '1/3, 2/3, z' or '0, 0, 0'.")
+    position = Quantity(
+        type=np.float64, shape=[3],
+        description='Representative fractional position: ``coordinates`` '
+                    'with the free parameters evaluated, wrapped into [0, 1).')
 
 
 class MaterialsEntry(PlotSection, Schema):
@@ -108,16 +136,39 @@ class MaterialsEntry(PlotSection, Schema):
 
     # --- Structure identity ---
     prototype_label = Quantity(
-        type=str, description='Human-readable prototype label, e.g. diamond, rock salt.'
+        type=str,
+        description='Structure prototype: NOMAD\'s name (e.g. diamond, rock salt) '
+                    'if there is one, otherwise the AFLOW prototype label (e.g. '
+                    'A_cF8_227_a). Matched on the idealised (parent) symmetry at '
+                    '0.4 Å, i.e. parent space group and Wyckoff letters, so a '
+                    'strained variant gets the prototype of its parent structure.',
     )
     pearson_symbol = Quantity(type=str, description='Pearson symbol, e.g. cF8, hP2.')
     crystal_system = Quantity(type=str)
     bravais_lattice = Quantity(type=str)
     space_group = Quantity(type=str)
     space_group_number = Quantity(type=int)
+    parent_space_group = Quantity(
+        type=str,
+        description='Idealised symmetry at a loose tolerance (0.4 Å); identifies '
+                    'the parent structure of strained or slightly distorted '
+                    'variants. Space group symbol.',
+    )
+    parent_space_group_number = Quantity(
+        type=int,
+        description='Idealised symmetry at a loose tolerance (0.4 Å); identifies '
+                    'the parent structure of strained or slightly distorted '
+                    'variants. Space group number.',
+    )
+    parent_crystal_system = Quantity(
+        type=str,
+        description='Idealised symmetry at a loose tolerance (0.4 Å); identifies '
+                    'the parent structure of strained or slightly distorted '
+                    'variants. Crystal system.',
+    )
 
     # --- Key properties (store distribution summaries, not only means) ---
-    # NOTE: not yet populated by the parser/augment step; kept as the planned
+    # NOTE: not yet populated by the parser; kept as the planned
     # target quantities and deliberately not exposed in the app until filled.
     band_gap_mean = Quantity(type=float)
     band_gap_median = Quantity(type=float)
@@ -157,12 +208,12 @@ class MaterialsEntry(PlotSection, Schema):
     augmented_at = Quantity(
         type=str,
         description='ISO8601 timestamp of when the representative was '
-                    'selected / the db row was last written.',
+                    'selected (the material record was written).',
     )
     source_n_entries_at_augment = Quantity(
         type=int,
-        description='Population size recorded at augmentation time; compare '
-                    'against n_entries to detect staleness.',
+        description='Number of entries of the material when the representative '
+                    'was selected; compare against n_entries to detect staleness.',
     )
     is_scan_type = Quantity(
         type=bool,
@@ -181,7 +232,7 @@ class MaterialsEntry(PlotSection, Schema):
                     'filtering step.',
     )
 
-    # --- Nearest neighbours (offline kNN over the representatives) ---
+    # --- Nearest neighbours (kNN over the representatives) ---
     # The neighbour table itself is a repeating sub-section, which means its
     # fields are non-scalar and cannot be used for faceting in the app. The
     # summary scalars below are the facetable projection of it, and describe
@@ -197,8 +248,8 @@ class MaterialsEntry(PlotSection, Schema):
     knn_n_neighbors = Quantity(
         type=int,
         description='Neighbours found for the primary descriptor; below knn_k '
-                    'when too few candidates existed. This counts what was '
-                    'computed offline, so it can exceed the number of rows in '
+                    'when too few candidates existed. This counts every '
+                    'neighbour found, so it can exceed the number of rows in '
                     'nearest_neighbors when the parser max_neighbors cap is set.',
     )
     knn_built = Quantity(
@@ -226,6 +277,64 @@ class MaterialsEntry(PlotSection, Schema):
         description='Fraction of the stored neighbours sharing the identical '
                     'element set.',
     )
+    knn_nearest_material_id = Quantity(
+        type=str, description='Material id of the single most similar neighbour.'
+    )
+    knn_nearest_label = Quantity(
+        type=str,
+        description='Formula and space group of the most similar neighbour and '
+                    'the similarity to it, e.g. "SiC (F-43m) · 0.971".',
+    )
+    knn_nearest_url = Quantity(
+        type=str,
+        description='Link to the materials entry of the closest material, '
+                    'relative to the Materials app page ("materials/<entry_id>"); '
+                    'read by the app\'s "Open closest material" row action.',
+    )
+    knn_same_elements = Quantity(
+        type=str,
+        description='How many of the neighbours have the identical element '
+                    'set, e.g. "3/5" (knn_chem_fraction as a count).',
+    )
+    # statistics of the whole neighbour graph (graph_stats.py): only from the
+    # full run over all materials, never from per-upload processing
+    knn_in_degree = Quantity(
+        type=int,
+        description='How many other materials list this one among their k '
+                    'nearest neighbours (full run over all materials, see '
+                    'knn_graph_built).',
+    )
+    knn_has_mutual = Quantity(
+        type=bool,
+        description='At least one of the k nearest neighbours also lists this '
+                    'material among its own k nearest.',
+    )
+    knn_uniqueness = Quantity(
+        type=MEnum('unique', 'typical', 'representative'),
+        description="'unique': no other material lists it (in-degree 0); "
+                    "'representative': in-degree at or above the 95th "
+                    "percentile of all in-degrees; 'typical': in between.",
+    )
+    knn_mean_similarity_percentile = Quantity(
+        type=float,
+        description='Share (0-100) of the other materials whose mean similarity '
+                    'to their k nearest neighbours is strictly lower than this '
+                    'one\'s (full run over all materials, see knn_graph_built).',
+    )
+    knn_graph_built = Quantity(
+        type=str,
+        description='Build (timestamp) of the neighbour lists the in-degree, '
+                    'mutual and uniqueness values come from. Differs from '
+                    'knn_built when this entry\'s neighbour list was rebuilt '
+                    'later: the values are then stale until the next full run.',
+    )
+    knn_neighbor_ids = Quantity(
+        type=str,
+        shape=['*'],
+        description='Material ids of all neighbours of the primary descriptor '
+                    '(read by the GUI\'s "Show similar materials" link; a list, '
+                    'so it cannot be an app filter).',
+    )
     knn_config = Quantity(
         type=JSON,
         description='Descriptor configuration the neighbour lists were built '
@@ -242,9 +351,9 @@ class MaterialsEntry(PlotSection, Schema):
         type=JSON, description='Arbitrary JSON describing a representative structure'
     )
 
-    # Wyckoff positions of the representative conventional cell.
+    # Wyckoff sets of the representative conventional cell.
     wyckoff_positions = SubSection(
-        sub_section=WyckoffSet.m_def,
+        sub_section=MaterialsWyckoffSet.m_def,
         repeats=True,
         description='Wyckoff sets of the representative conventional cell.',
     )

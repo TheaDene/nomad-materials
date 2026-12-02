@@ -69,7 +69,11 @@ FILTER_CONFIG = {
 #      MBTR computed over the species of each structure and mapped into the
 #      global layout (rows bit-identical to version 2 at equal settings);
 #      empty k2 rejected as EMPTY_K2
-DESCRIPTOR_VERSION = 3
+#   4  l2 norm over the non-zero values only (no dense array of the global
+#      width per structure): rows equal dscribe's up to float32 rounding
+#      (relative ~1e-7) instead of bit-identical. Introduced together with
+#      the fixed species list of all 118 elements (parser default 'all')
+DESCRIPTOR_VERSION = 4
 
 # reason prefix for a descriptor computation that raised (as opposed to a
 # structure the filter rejects): retried next time, never cached
@@ -200,22 +204,19 @@ def _l2_global_row(dense: np.ndarray, imap: np.ndarray, n_global: int):
     """Un-normalised dense term over a species subset -> L2-normalised
     1 x n_global CSR in the global layout, or None if the term is empty.
 
-    Bit-identical to dscribe 2.1.2 MBTR(normalization="l2") over the global
-    species list, which divides by np.linalg.norm(np.array(x.data)) of the
-    GLOBAL dense array: that norm is a BLAS dot whose summation order depends
-    on where the values sit, so it is computed on the global layout (zeros
-    add exactly 0). The division is element-wise, so dividing only the
-    non-zero values gives the same numbers; exact zeros are dropped as
-    format_array does."""
+    Equal to dscribe 2.1.2 MBTR(normalization="l2") over the global species
+    list up to float32 rounding (relative ~1e-7), not bit-identical: dscribe
+    takes the norm of the GLOBAL dense array, a BLAS dot whose summation
+    order depends on where the values sit. Here the norm is taken over the
+    non-zero values only (in float64), which avoids allocating a dense array
+    of the global width per structure (~75 M floats for k3 at 118 species).
+    Exact zeros are dropped as format_array does."""
     nz = np.flatnonzero(dense)
     if nz.size == 0:
         return None
     gidx, vals = imap[nz], dense[nz]
-    full = np.zeros(n_global, dtype=dense.dtype)
-    full[gidx] = vals
-    norm = np.linalg.norm(np.array(full.data))
-    del full
-    vals = vals / norm
+    norm = np.linalg.norm(vals.astype(np.float64))
+    vals = (vals / norm).astype(dense.dtype)
     order = np.argsort(gidx, kind="stable")
     gidx, vals = gidx[order], vals[order]
     keep = vals != 0
@@ -233,7 +234,8 @@ class MBTRCalculator:
     cached), and its columns are mapped into the full layout. dscribe builds
     a dense vector of the full length per structure (9.4 M floats for k3 at
     59 species, ~1.5 GB at 118), which was a fixed ~0.2 s per structure; the
-    subset MBTR avoids that. Rows are bit-identical (see _l2_global_row).
+    subset MBTR avoids that. Rows equal dscribe's up to float32 rounding
+    (see _l2_global_row).
     Not thread-safe; create one per worker process.
     """
 

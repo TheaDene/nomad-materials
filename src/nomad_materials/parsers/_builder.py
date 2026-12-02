@@ -1,6 +1,6 @@
 # nomad-materials/src/nomad_materials/parsers/_builder.py
 """
-Reusable analysis core for the Materials .db parser.
+Reusable analysis core for the materials parser (parsers/materials_parser.py).
 
 This is a refactor of the original stand-alone ``build_archives.py`` script.
 Everything related to the command line, DBSCAN-label loading and writing
@@ -8,9 +8,6 @@ Everything related to the command line, DBSCAN-label loading and writing
 helpers the parser needs:
 
   * element data (ase.data, with a small built-in fallback)
-  * an ASE-SQLite ``.db`` reader (``read_structures``)
-  * representative-entry selection within a set of structures
-    (``pick_representative``)
   * formula / composition helpers
   * symmetry + conventional-cell analysis via MatID (NOMAD's engine) with a
     spglib fallback (``symmetry_and_topology``)
@@ -24,9 +21,9 @@ relevant feature simply degrades to ``None``.
 from __future__ import annotations
 
 import math
-import sqlite3
-from collections import Counter, defaultdict
-from pathlib import Path
+import re
+from collections import Counter
+from fractions import Fraction
 
 import numpy as np
 
@@ -50,7 +47,6 @@ def _warn_once(logger, tag: str, msg: str) -> None:
 # --------------------------------------------------------------------------- #
 try:
     from ase.data import atomic_masses as _ASE_MASS
-    from ase.data import atomic_names as _ASE_NAME
     from ase.data import chemical_symbols as _ASE_SYM
 
     _HAVE_ASE = True
@@ -76,30 +72,12 @@ def elem_symbol(z: int) -> str:
     return f'X{z}'
 
 
-def elem_name(z: int):
-    if _HAVE_ASE:
-        return _ASE_NAME[z].capitalize()
-    return _FALLBACK[z][1] if z in _FALLBACK else None
-
-
 def elem_mass_amu(z: int):
     if _HAVE_ASE:
         return float(_ASE_MASS[z])
     if z in _FALLBACK:
         return _FALLBACK[z][2]
     return None
-
-
-# ASE stores the per-row ``data`` dict in the BLOB column, encoded with its own
-# binary format for db version >= 9 and as JSON text for older files. The
-# decoder lives in different modules across ASE versions, hence the chain.
-try:
-    from ase.db.core import bytes_to_object as _bytes_to_object
-except Exception:
-    try:
-        from ase.io.ulm import bytes_to_object as _bytes_to_object
-    except Exception:
-        _bytes_to_object = None
 
 
 _SYM_TO_Z = None
@@ -115,363 +93,6 @@ def _sym_to_z(sym: str) -> int:
     return _SYM_TO_Z.get(sym, 0)
 
 
-# --------------------------------------------------------------------------- #
-# ASE-SQLite .db reader
-# --------------------------------------------------------------------------- #
-# Tables that make a SQLite file an ASE database (the minimum this reader
-# needs). Checked before any data query so that arbitrary SQLite files are
-# never claimed by the parser and never crash it.
-_ASE_TABLES = frozenset({'systems', 'text_key_values'})
-
-
-def _connect_ro(db_path: Path) -> sqlite3.Connection:
-    """Open a SQLite db strictly read-only.
-
-    A plain ``sqlite3.connect(path)`` opens read-write: it silently *creates*
-    the file when the path does not exist and may drop journal/WAL files next
-    to the mainfile. A parser must never be able to touch the mainfile, hence
-    the ``mode=ro`` URI.
-    """
-    return sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
-
-
-def _is_ase_db(cur: sqlite3.Cursor) -> bool:
-    tables = {r[0] for r in cur.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
-    return _ASE_TABLES <= tables
-
-
-# Per-row metadata written by the offline augmentation step (augment_db.py).
-# Present only in pre-augmented dbs (one row per material_id); absent keys
-# simply do not appear in the returned 'augment' dict.
-#
-# NOTE: 'source_entry_ids' used to be listed here, but ASE writes it into the
-# row's ``data`` BLOB, not into text_key_values -- so the lookup never matched
-# and materials.source_entry_ids was silently left empty on every augmented db.
-# It now arrives via _decode_row_data() below, as a real list.
-_AUG_TEXT_KEYS = (
-    'representative_mode', 'dbscan_scope', 'augmented_at',
-)
-_AUG_NUM_KEYS = (
-    'n_entries', 'n_entries_clustered', 'rep_mean_similarity', 'dbscan_eps',
-    'source_n_entries_at_augment',
-)
-
-# Scalar summaries written by add_knn_to_db.py. Matched by prefix rather than
-# by name because the descriptor is part of the key ('knn_elem_mean_sim',
-# 'knn_blind_1_sim', 'knn_elem_samechem_n', ...) and the descriptor set is not
-# fixed. '/' is the LIKE escape char so the literal '_' is not a wildcard.
-_KNN_KEY_LIKE = 'knn/_%'
-
-
-def _decode_row_data(blob, logger=None) -> dict:
-    """Decode one ASE ``systems.data`` BLOB into a dict (``{}`` when absent).
-
-    Never raises: a row whose data cannot be decoded simply contributes no
-    extra keys, which degrades to the previous behaviour rather than failing
-    the whole parse.
-    """
-    if blob is None:
-        return {}
-    try:
-        if isinstance(blob, str):
-            if blob in ('', 'null', '{}'):
-                return {}
-            from ase.io.jsonio import decode as _json_decode
-            return _json_decode(blob) or {}
-        if _bytes_to_object is None:
-            _warn_once(logger, 'nodecoder',
-                       'ASE binary decoder unavailable: row data blobs '
-                       '(source_entry_ids, knn) will not be read.')
-            return {}
-        return _bytes_to_object(bytes(blob)) or {}
-    except Exception as exc:  # noqa: BLE001
-        _warn_once(logger, 'datablob',
-                   f'could not decode an ASE data blob ({exc!r}); '
-                   'source_entry_ids / knn skipped for the affected rows.')
-        return {}
-
-
-def read_db_metadata(db_path: Path, logger=None) -> dict:
-    """Return the file-level ``db.metadata`` dict (``{}`` when absent).
-
-    add_knn_to_db.py writes the kNN provenance (k, metric, species, MBTR
-    config) here once per file rather than on every row, so it has to be read
-    separately from the per-row scan.
-    """
-    try:
-        con = _connect_ro(db_path)
-    except sqlite3.Error:
-        return {}
-    try:
-        row = con.execute(
-            "SELECT value FROM information WHERE name='metadata'").fetchone()
-    except sqlite3.Error:
-        return {}
-    finally:
-        con.close()
-    if not row or not row[0]:
-        return {}
-    try:
-        import json
-        return json.loads(row[0]) or {}
-    except (ValueError, TypeError) as exc:
-        _warn_once(logger, 'dbmeta',
-                   f'could not decode db.metadata ({exc!r}); ignoring.')
-        return {}
-
-
-def read_material_ids(db_path: Path) -> dict[str, int] | None:
-    """Lightweight key listing for ``is_mainfile``: ``material_id -> count``.
-
-    Only queries the key-value tables; no geometry blobs are deserialized.
-    The count is the number of db rows per material_id (raw dbs), or the
-    population size from the ``n_entries`` key when present (augmented dbs,
-    where every material has exactly one row) -- so the ``max_materials``
-    "largest first" ranking is meaningful for both db shapes.
-
-    Returns ``None`` when the file is not an ASE database at all (missing
-    ASE tables, unreadable, ...) -- the parser then does NOT match -- and an
-    empty dict when it IS an ASE db that simply carries no ``material_id``
-    keys (matched as a single synthetic material).
-    """
-    try:
-        con = _connect_ro(db_path)
-    except sqlite3.Error:
-        return None
-    try:
-        cur = con.cursor()
-        if not _is_ase_db(cur):
-            return None
-        mid_by_rid = {rid: v for v, rid in cur.execute(
-            "SELECT value,id FROM text_key_values WHERE key='material_id'")
-            if v}
-        pop_by_rid = {rid: int(v) for v, rid in cur.execute(
-            "SELECT value,id FROM number_key_values WHERE key='n_entries'")
-            if v is not None}
-        counts: Counter = Counter()
-        for rid, m in mid_by_rid.items():
-            counts[m] += pop_by_rid.get(rid, 1)
-        return dict(counts)
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-
-
-def read_structures(db_path: Path, logger=None):
-    """Read an ASE-SQLite ``.db``.
-
-    Returns ``(structs, mid_to_entries)`` where ``structs`` maps
-    ``entry_id -> dict(numbers, positions[A], cell[A], pbc, natoms,
-    material_id, augment)`` and ``mid_to_entries`` maps
-    ``material_id -> [entry_id, ...]``.
-
-    Two db shapes are supported transparently:
-
-      * raw dbs: one row per source calculation, keyed by ``entry_id``;
-        ``augment`` is an empty dict.
-      * pre-augmented dbs (``augment_db.py``): one row per ``material_id``,
-        keyed by ``representative_entry_id`` (no ``entry_id`` key exists);
-        ``augment`` carries the offline selection metadata
-        (representative_mode, dbscan_eps, n_entries, ...).
-
-    ``augment`` merges three sources: the scalar key-value tables, the
-    ``knn_*`` scalars written by add_knn_to_db.py, and the decoded per-row
-    ``data`` blob (``source_entry_ids`` and the ``knn`` neighbour lists).
-
-    Degrades gracefully: if the file is not an ASE db (or unreadable), a
-    warning is logged and ``({}, {})`` is returned instead of raising.
-    """
-    try:
-        con = _connect_ro(db_path)
-    except sqlite3.Error as exc:
-        _warn_once(logger, 'dbopen',
-                   f'could not open {db_path} read-only ({exc!r}); skipping.')
-        return {}, defaultdict(list)
-    cur = con.cursor()
-    try:
-        if not _is_ase_db(cur):
-            _warn_once(logger, 'notase',
-                       f'{db_path} is SQLite but not an ASE database '
-                       '(missing systems/text_key_values tables); skipping.')
-            return {}, defaultdict(list)
-        eid = {r[0]: r[1] for r in cur.execute(
-            "SELECT id,value FROM text_key_values WHERE key='entry_id'")}
-        if not eid:
-            # pre-augmented db: one row per material_id, keyed by the
-            # representative entry chosen offline
-            eid = {r[0]: r[1] for r in cur.execute(
-                "SELECT id,value FROM text_key_values "
-                "WHERE key='representative_entry_id'")}
-        mid = {r[0]: r[1] for r in cur.execute(
-            "SELECT id,value FROM text_key_values WHERE key='material_id'")}
-
-        # offline augmentation metadata (empty dicts for raw dbs)
-        aug: dict[int, dict] = defaultdict(dict)
-        q = ','.join('?' * len(_AUG_TEXT_KEYS))
-        for key, value, rid in cur.execute(
-            f'SELECT key,value,id FROM text_key_values WHERE key IN ({q})',
-            _AUG_TEXT_KEYS,
-        ):
-            aug[rid][key] = value
-        q = ','.join('?' * len(_AUG_NUM_KEYS))
-        for key, value, rid in cur.execute(
-            f'SELECT key,value,id FROM number_key_values WHERE key IN ({q})',
-            _AUG_NUM_KEYS,
-        ):
-            if value is not None:
-                aug[rid][key] = float(value)
-
-        # kNN scalar summaries (both tables: knn_built/knn_descriptors/
-        # knn_<desc>_1 are text, the similarities and counts are numeric).
-        for table in ('text_key_values', 'number_key_values'):
-            for key, value, rid in cur.execute(
-                f"SELECT key,value,id FROM {table} "
-                "WHERE key LIKE ? ESCAPE '/'", (_KNN_KEY_LIKE,),
-            ):
-                if value is not None:
-                    aug[rid][key] = value
-
-        structs, mid_to_entries = {}, defaultdict(list)
-        for rid, nat, nums, pos, cell, pbc, blob in cur.execute(
-            'SELECT id,natoms,numbers,positions,cell,pbc,data FROM systems'
-        ):
-            row_data = _decode_row_data(blob, logger=logger)
-            e = eid.get(rid)
-            if not e:
-                continue
-            Z = np.frombuffer(nums, np.int32).astype(int) if nums else np.array([], int)
-            structs[e] = {
-                'numbers': Z,
-                'positions': np.frombuffer(pos, np.float64).reshape(-1, 3),  # Angstrom
-                'cell': np.frombuffer(cell, np.float64).reshape(3, 3),        # Angstrom
-                'pbc': (
-                    [bool(pbc & (1 << i)) for i in range(3)] if isinstance(pbc, int)
-                    else (np.frombuffer(pbc, bool).tolist() if pbc is not None
-                          else [True, True, True])
-                ),
-                'natoms': int(nat),
-                'material_id': mid.get(rid, ''),
-                # key-value scalars first, then the decoded data blob, so the
-                # richer list-valued entries (source_entry_ids, knn) win on the
-                # (currently impossible) name clash.
-                'augment': {**aug.get(rid, {}), **row_data},
-            }
-            m = mid.get(rid)
-            if m:
-                mid_to_entries[m].append(e)
-        return structs, mid_to_entries
-    except sqlite3.Error as exc:
-        _warn_once(logger, 'dbread',
-                   f'error reading {db_path} ({exc!r}); skipping.')
-        return {}, defaultdict(list)
-    finally:
-        con.close()
-
-
-# --------------------------------------------------------------------------- #
-# representative-entry choice within a set of members
-# --------------------------------------------------------------------------- #
-def _structure_fingerprint(st, max_atoms=64, rmax=8.0, nbins=48):
-    """Cheap, count-normalised RDF-style fingerprint (minimum-image) from coords."""
-    pos = np.asarray(st['positions'], float)
-    n = len(pos)
-    if n == 0:
-        return None
-    if n > max_atoms:
-        pos = pos[np.linspace(0, n - 1, max_atoms).astype(int)]
-        n = len(pos)
-    try:
-        cell = np.asarray(st['cell'], float)
-        frac = (np.linalg.inv(cell.T) @ pos.T).T
-        df = frac[:, None, :] - frac[None, :, :]
-        df -= np.round(df)  # minimum image
-        dist = np.sqrt(((df @ cell) ** 2).sum(-1))
-    except Exception:
-        d = pos[:, None, :] - pos[None, :, :]
-        dist = np.sqrt((d * d).sum(-1))
-    dd = dist[np.triu_indices(n, k=1)]
-    dd = dd[dd <= rmax]
-    hist = np.histogram(dd, bins=nbins, range=(0.0, rmax))[0].astype(float)
-    s = hist.sum()
-    return hist / s if s else hist
-
-
-def _medoid(ids, vectors):
-    """entry_id whose summed L2 distance to the others is smallest."""
-    F = np.vstack(vectors)
-    sq = np.einsum('ij,ij->i', F, F)
-    D = np.sqrt(np.maximum(sq[:, None] + sq[None, :] - 2 * F @ F.T, 0.0))
-    return ids[int(np.argmin(D.sum(axis=1)))]
-
-
-def pick_representative(member_ids, structs, *, method='auto', feat_by_entry=None,
-                        max_fp_atoms=64, max_members=512, logger=None):
-    """Choose one representative entry_id from a set of members.
-
-    method: 'auto'           -> feature-medoid if features given, else struct-medoid
-            'feature-medoid'  -> medoid in a supplied feature space
-            'struct-medoid'   -> medoid of coordinate structural fingerprints
-            'median-volume'   -> entry with the median cell volume
-            'first'           -> first member (deterministic, no computation)
-
-    ``max_members`` caps the O(N^2) medoid step: above it, members are
-    sub-sampled evenly (deterministic), mirroring the consensus cap. Only
-    relevant for raw dbs -- augmented dbs have a single member per material.
-    """
-    member_ids = list(member_ids)
-    if len(member_ids) == 1:
-        return member_ids[0]
-    if method == 'auto':
-        method = 'feature-medoid' if feat_by_entry else 'struct-medoid'
-
-    if method == 'first':
-        return member_ids[0]
-
-    if max_members and len(member_ids) > max_members:
-        if logger is not None:
-            logger.info('pick_representative: sampling members',
-                        data=dict(n=len(member_ids), cap=max_members))
-        step = max(1, len(member_ids) // max_members)
-        member_ids = member_ids[::step][:max_members]
-
-    if method == 'median-volume':
-        vols = sorted((abs(float(np.linalg.det(structs[e]['cell']))), e)
-                      for e in member_ids if e in structs)
-        return vols[len(vols) // 2][1] if vols else member_ids[0]
-
-    if method == 'feature-medoid':
-        if not feat_by_entry:
-            _warn_once(logger, 'nofeat',
-                       'feature-medoid requested but no features available; '
-                       'falling back to struct-medoid.')
-        else:
-            ids = [e for e in member_ids if e in feat_by_entry]
-            if len(ids) >= 2:
-                return _medoid(ids, [feat_by_entry[e] for e in ids])
-            _warn_once(logger, 'featmiss',
-                       'features missing for members; falling back to struct-medoid.')
-
-    # struct-medoid (also the fallback path)
-    try:
-        ids, fps = [], []
-        for e in member_ids:
-            fp = _structure_fingerprint(structs[e], max_atoms=max_fp_atoms)
-            if fp is not None:
-                ids.append(e)
-                fps.append(fp)
-        if len(ids) >= 2:
-            return _medoid(ids, fps)
-    except Exception as exc:  # noqa: BLE001
-        _warn_once(logger, 'medoidfail',
-                   f'struct-medoid failed ({exc!r}); using median-volume.')
-    return pick_representative(member_ids, structs, method='median-volume', logger=logger)
-
-
-# --------------------------------------------------------------------------- #
-# formula / composition helpers
-# --------------------------------------------------------------------------- #
 def counts_of(numbers) -> dict[str, int]:
     c = Counter(int(z) for z in numbers)
     return {elem_symbol(z): n for z, n in sorted(c.items())}
@@ -489,39 +110,6 @@ def _hill_order(symbols):
 
 def formula_hill(counts):
     return ''.join(f"{s}{counts[s] if counts[s] > 1 else ''}" for s in _hill_order(counts))
-
-
-def _reduced_counts(counts):
-    g = math.gcd(*counts.values()) if counts else 1
-    g = g or 1
-    return {s: counts[s] // g for s in counts}
-
-
-def formula_reduced(counts):
-    r = _reduced_counts(counts)
-    return ''.join(f"{s}{r[s] if r[s] > 1 else ''}" for s in _hill_order(r))
-
-
-def formula_anonymous(counts):
-    r = sorted(_reduced_counts(counts).values(), reverse=True)
-    letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-    return ''.join(f"{letters[i]}{n if n > 1 else ''}" for i, n in enumerate(r))
-
-
-def elemental_composition(counts):
-    total = sum(counts.values())
-    masses = {s: elem_mass_amu(_sym_to_z(s)) for s in counts}
-    tot_mass = sum((masses[s] or 0.0) * counts[s] for s in counts)
-    out = []
-    for s in _hill_order(counts):
-        m_amu = masses[s]
-        out.append({
-            'element': s,
-            'mass': (m_amu * AMU_KG) if m_amu is not None else None,
-            'atomic_fraction': counts[s] / total if total else None,
-            'mass_fraction': ((m_amu or 0.0) * counts[s] / tot_mass) if tot_mass else None,
-        })
-    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -552,6 +140,17 @@ try:
     _HAVE_NOMAD = True
 except Exception:
     _HAVE_NOMAD = False
+
+# MatID symmetry tolerances (Angstrom). NOMAD analyses each entry with MatID
+# at normalize.symmetry_tolerance (0.1) and hashes that space group and its
+# Wyckoff sets into the material_id, i.e. this is the tolerance the materials
+# are grouped by. The displayed symmetry, conventional cell, Wyckoff sets and
+# formula use it too, so they describe the material NOMAD grouped. MatID's own
+# default (0.4) is loose enough to idealise strained or slightly distorted
+# variants (e.g. diamond Si compressed along [111], R-3m at 0.1) to their
+# parent structure (Fd-3m); it is only used for the parent_* symmetry.
+SYMMETRY_TOL = 0.1
+PARENT_SYMMETRY_TOL = 0.4
 
 _CRYSTAL_SYSTEMS = [
     (2, 'triclinic'), (15, 'monoclinic'), (74, 'orthorhombic'), (142, 'tetragonal'),
@@ -592,9 +191,16 @@ def _cell_params(lattice_ang):
     }
 
 
+_NO_PROTOTYPE = {'prototype_formula': None, 'prototype_aflow_id': None,
+                 'structure_name': None, 'strukturbericht_designation': None}
+
+
 def _aflow_prototype(spg_number, conv_numbers, conv_wyckoff_letters, logger=None):
-    blank = {'prototype_formula': None, 'prototype_aflow_id': None,
-             'structure_name': None, 'strukturbericht_designation': None}
+    """AFLOW prototype of a conventional cell, matched on space group and
+    Wyckoff letters only (not geometry). ``structure_name`` is NOMAD's name
+    for the library's notes (results.structure_name_map, e.g. 'Diamond (A4)
+    Structure' -> 'diamond'), as NOMAD's topology normalizer does."""
+    blank = dict(_NO_PROTOTYPE)
     if not _HAVE_NOMAD:
         return blank
     try:
@@ -604,12 +210,14 @@ def _aflow_prototype(spg_number, conv_numbers, conv_wyckoff_letters, logger=None
         proto = _nomad_atomutils.search_aflow_prototype(int(spg_number), norm)
         if not proto:
             return blank
+        from nomad.datamodel.results import structure_name_map
+
         g = proto.get
         return {
             'prototype_formula': g('Prototype') or g('prototype_formula'),
             'prototype_aflow_id': g('aflow_prototype_id') or g('aflow_prototype_name'),
-            'structure_name': g('Notes') or g('structure_name') or g('prototype_name'),
-            'strukturbericht_designation': (g('Strukturbericht_designation')
+            'structure_name': structure_name_map.get(g('Notes')),
+            'strukturbericht_designation': (g('Strukturbericht Designation')
                                             or g('strukturbericht_designation')),
         }
     except Exception as exc:  # noqa: BLE001
@@ -624,7 +232,8 @@ def _structure_name_allowed():
     try:
         from nomad.datamodel.results import Symmetry as _Sym
         t = _Sym.structure_name.type
-        for attr in ('_values', 'values'):
+        # nomad 2.x metainfo Enum: _unique_values
+        for attr in ('_unique_values', '_values', 'values'):
             v = getattr(t, attr, None)
             if isinstance(v, dict):
                 return set(v.keys())
@@ -657,7 +266,6 @@ def _assemble(*, spg_no, intl, hall_number, hall_symbol, point_group,
     brav = _bravais(intl, csys)
     conv_num = [int(z) for z in conv_num]
     n_atoms = len(conv_num)
-    counts = counts_of(conv_num)
     params = _cell_params(conv_lat_ang)
     tot_mass_kg = sum((elem_mass_amu(z) or 0.0) for z in conv_num) * AMU_KG
     struct_name = _safe_structure_name(proto.get('structure_name'), logger=logger)
@@ -723,13 +331,83 @@ def _spglib_origin_transform(numbers, positions_ang, cell_ang):
         return None, None
 
 
+_COORD_TERM = re.compile(r'([+-]?)(\d+(?:/\d+)?)?([xyz]?)')
+
+
+def _evaluate_coordinate(expression, free) -> float:
+    """Value of one Wyckoff coordinate such as '-x+1/2', '2x', 'x-y' or '1/4',
+    with the free parameters in ``free`` ({'x': .., ...}). A small linear
+    parser, no eval(); raises ValueError on anything else or on a missing
+    parameter."""
+    text = str(expression).replace(' ', '')
+    terms = re.findall(r'[+-]?[^+-]+', text)
+    if not text or ''.join(terms) != text:
+        raise ValueError(f'malformed coordinate {expression!r}')
+    total = Fraction(0)
+    for term in terms:
+        match = _COORD_TERM.fullmatch(term)
+        if match is None or not (match[2] or match[3]):
+            raise ValueError(f'malformed term {term!r} in {expression!r}')
+        sign, number, var = match.groups()
+        value = Fraction(number) if number else Fraction(1)
+        if var:
+            if free.get(var) is None:
+                raise ValueError(f'free parameter {var} missing for {expression!r}')
+            value *= Fraction(free[var])
+        total += -value if sign == '-' else value
+    return float(total)
+
+
+def _site_symmetry_symbols(lattice, frac, numbers, symprec):
+    """Per-atom (site-symmetry symbol, Wyckoff letter) of the conventional cell
+    from spglib, or None if spglib is unavailable or fails. The letter lets
+    the caller check that spglib uses the same setting as MatID."""
+    if not _HAVE_SPGLIB:
+        return None
+    try:
+        ds = spglib.get_symmetry_dataset(
+            (np.asarray(lattice, float), np.asarray(frac, float),
+             [int(z) for z in numbers]), symprec=symprec)
+        if isinstance(ds, dict):
+            symbols, letters = ds['site_symmetry_symbols'], ds['wyckoffs']
+        else:
+            symbols, letters = ds.site_symmetry_symbols, ds.wyckoffs
+        return [(str(s), str(w)) for s, w in zip(symbols, letters)]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _check_wyckoff_sets(sets, conv_frac, spg_no, logger=None, tol=1e-3):
+    """Warn (never raise) when the Wyckoff sets do not describe the cell: the
+    multiplicities must add up to its atom count, and each set's ``position``
+    must be, modulo lattice translations, the position of one of its atoms."""
+    if logger is None:
+        return
+    total = sum(ws.get('multiplicity') or 0 for ws in sets)
+    if total != len(conv_frac):
+        logger.warning('Wyckoff multiplicities do not add up to the atom count',
+                       data=dict(space_group=spg_no, sum_multiplicities=total,
+                                 n_atoms=len(conv_frac)))
+    for ws in sets:
+        if ws.get('position') is None:
+            continue
+        diff = conv_frac[ws['indices']] - np.asarray(ws['position'])
+        diff -= np.round(diff)
+        if not len(diff) or np.abs(diff).max(axis=1).min() > tol:
+            logger.warning('Wyckoff position matches no atom of its set',
+                           data=dict(space_group=spg_no,
+                                     wyckoff_letter=ws.get('wyckoff_letter'),
+                                     element=ws.get('element'),
+                                     position=ws['position']))
+
+
 def _via_matid(numbers, positions_ang, cell_ang, logger=None):
     from ase import Atoms
     cell = np.asarray(cell_ang, float)
     frac = np.linalg.solve(cell.T, np.asarray(positions_ang, float).T).T % 1.0
     atoms = Atoms(numbers=[int(z) for z in numbers], scaled_positions=frac,
                   cell=cell, pbc=True)
-    sa = SymmetryAnalyzer(atoms)
+    sa = SymmetryAnalyzer(atoms, symmetry_tol=SYMMETRY_TOL)
 
     spg_no = int(sa.get_space_group_number())
     intl = str(sa.get_space_group_international_short())
@@ -742,30 +420,77 @@ def _via_matid(numbers, positions_ang, cell_ang, logger=None):
     conv_lat = np.asarray(conv.get_cell())       # Angstrom
     conv_cart = np.asarray(conv.get_positions())  # Angstrom
 
-    try:
-        wyck_letters = list(sa.get_wyckoff_letters_conventional())
-    except Exception:
-        wyck_letters = [None] * len(conv_num)
+    conv_frac = np.asarray(conv.get_scaled_positions(), float)
+    site_symmetry = _site_symmetry_symbols(conv_lat, conv_frac, conv_num,
+                                           symprec=sa.symmetry_tol)
 
     sets = []
     for ws in sa.get_wyckoff_sets_conventional():
         elem = getattr(ws, 'element', None)
         if isinstance(elem, (int, np.integer)):
             elem = elem_symbol(int(elem))
-        sets.append({
-            'wyckoff_letter': getattr(ws, 'wyckoff_letter', None),
-            'indices': [int(i) for i in getattr(ws, 'indices', [])],
-            'element': elem,
-        })
+        letter = getattr(ws, 'wyckoff_letter', None)
+        indices = [int(i) for i in getattr(ws, 'indices', [])]
+        entry = {'wyckoff_letter': letter, 'indices': indices, 'element': elem}
+        # free Wyckoff parameters (fractional, conventional cell): only set
+        # where the site has one (diamond Si 8a has none, Si 4f in
+        # P6_3/mmc has z)
+        free = {}
+        for name in ('x', 'y', 'z'):
+            value = getattr(ws, name, None)
+            if value is not None:
+                free[name] = entry[name] = round(float(value), 8)
+        if getattr(ws, 'multiplicity', None) is not None:
+            entry['multiplicity'] = int(ws.multiplicity)
+        # representative coordinate triplet of MatID's Wyckoff table, in the
+        # setting MatID (spglib) standardises to, e.g. ['1/3', '2/3', 'z']
+        template = getattr(ws, 'representative', None)
+        if template:
+            entry['coordinates'] = ', '.join(str(c).replace(' ', '') for c in template)
+            try:
+                entry['position'] = [
+                    round(_evaluate_coordinate(c, free) % 1.0, 8) for c in template]
+            except ValueError as exc:
+                if logger is not None:
+                    logger.warning('could not evaluate Wyckoff coordinates',
+                                   data=dict(space_group=spg_no, wyckoff_letter=letter,
+                                             coordinates=entry['coordinates'],
+                                             error=str(exc)))
+        if site_symmetry is not None and indices:
+            symbol_letter = site_symmetry[indices[0]]
+            if symbol_letter[1] == letter:
+                entry['site_symmetry'] = symbol_letter[0]
+        sets.append(entry)
+
+    _check_wyckoff_sets(sets, conv_frac, spg_no, logger=logger)
 
     origin, transform = _spglib_origin_transform(numbers, positions_ang, cell_ang)
-    proto = _aflow_prototype(spg_no, conv_num, wyck_letters, logger=logger)
-    return _assemble(spg_no=spg_no, intl=intl, hall_number=hall_number,
-                     hall_symbol=hall_symbol, point_group=point_group,
-                     conv_num=conv_num, conv_lat_ang=conv_lat, conv_cart_ang=conv_cart,
-                     wyckoff_sets=sets, origin_shift=origin,
-                     transformation_matrix=transform, method='matid', proto=proto,
-                     logger=logger)
+    # The prototype is matched on the parent (0.4 A) symmetry: on the 0.1 A
+    # cell a strained variant takes the prototype of whatever shares its
+    # space group and Wyckoff letters (diamond Si strained to I4_1/amd 4a
+    # would be beta-Sn, A5). The 0.1 A topology therefore gets none.
+    parent = SymmetryAnalyzer(atoms, symmetry_tol=PARENT_SYMMETRY_TOL)
+    parent_no = int(parent.get_space_group_number())
+    proto = _aflow_prototype(
+        parent_no, list(parent.get_conventional_system().get_atomic_numbers()),
+        list(parent.get_wyckoff_letters_conventional()), logger=logger)
+    sym_block, topology0, _ = _assemble(
+        spg_no=spg_no, intl=intl, hall_number=hall_number,
+        hall_symbol=hall_symbol, point_group=point_group,
+        conv_num=conv_num, conv_lat_ang=conv_lat, conv_cart_ang=conv_cart,
+        wyckoff_sets=sets, origin_shift=origin,
+        transformation_matrix=transform, method='matid', proto=_NO_PROTOTYPE,
+        logger=logger)
+    struct_name = _safe_structure_name(proto['structure_name'], logger=logger)
+    sym_block.update(
+        parent_space_group_number=parent_no,
+        parent_space_group_symbol=str(parent.get_space_group_international_short()),
+        parent_crystal_system=_crystal_system(parent_no),
+        prototype_formula=proto['prototype_formula'],
+        prototype_aflow_id=proto['prototype_aflow_id'],
+        structure_name=struct_name,
+        strukturbericht_designation=proto['strukturbericht_designation'])
+    return sym_block, topology0, struct_name
 
 
 def _via_spglib(numbers, positions_ang, cell_ang, logger=None):
@@ -883,7 +608,8 @@ def representative_structure(st, engine='auto', logger=None):
             from ase import Atoms
             atoms = Atoms(numbers=[int(z) for z in numbers], scaled_positions=frac0,
                           cell=cell, pbc=True)
-            conv = SymmetryAnalyzer(atoms).get_conventional_system()
+            conv = SymmetryAnalyzer(
+                atoms, symmetry_tol=SYMMETRY_TOL).get_conventional_system()
             conv_num = list(conv.get_atomic_numbers())
             conv_lat = np.asarray(conv.get_cell(), float)
             conv_cart = np.asarray(conv.get_positions(), float)
