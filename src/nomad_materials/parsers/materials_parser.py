@@ -61,49 +61,39 @@ whose sampled entries and settings did not change keep their record and MBTR
 (nothing is fetched for them), neighbour lists are recomputed. Without
 ``cache_dir`` everything is recomputed.
 
+The pipeline itself is in materials_db/runner.py (shared with the Action in
+nomad_materials/actions); this parser only matches the file, creates the
+child entries and hands them to runner.run_materials.
+
 Note: this does network calls and real computation inside a parser, which is
 fine for test sets of a few hundred materials. Long or large runs belong in
-an Action (later).
+the Action (nomad_materials/actions, ACTION_PLAN.md).
 """
 from __future__ import annotations
 
-import hashlib
-import json
-import tempfile
-from pathlib import Path
-
 from nomad.parsing import MatchingParser
 
-CENTRAL_API = "https://nomad-lab.eu/prod/v1/api/v1"
+from nomad_materials.data_processing.materials_db import runner
+from nomad_materials.data_processing.materials_db.runner import (  # noqa: F401
+    CENTRAL_API,
+    CONFIG_SETTINGS,
+    DEFAULT_ENTRY_URL,
+    RunOptions,
+    read_config,
+)
+from nomad_materials.data_processing.materials_db.runner import (
+    entry_url_of as _entry_url_of,  # noqa: F401  (kept for the tests)
+)
 
 # Matching kwargs understood by nomad.parsing.MatchingParser. We forward only
 # these to the base class so that any extra config fields defined on the entry
-# point (source, cache_dir, ...) never reach a constructor that does not expect
+# point (compute_consensus, ...) never reach a constructor that does not expect
 # them, regardless of the installed NOMAD version.
 _MATCHING_KEYS = (
     'mainfile_contents_re', 'mainfile_binary_header', 'mainfile_binary_header_re',
     'mainfile_mime_re', 'mainfile_name_re', 'mainfile_alternative',
     'mainfile_contents_dict', 'supported_compressions', 'domain',
 )
-
-# Settings in a *.materials.json (layout.MaterialsSettings fields); the
-# entry point fixes the others (species, symmetry engine, entry options).
-# k is fixed by the entry point too (one k for every kNN-derived quantity).
-CONFIG_SETTINGS = ("max_per_material", "query", "min_samples",
-                   "force_recompute", "ego_graph_two_hops")
-
-
-
-def read_config(path) -> dict | None:
-    """The config dict, or None if the file is not a valid materials config."""
-    try:
-        cfg = json.loads(Path(path).read_text())
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-    ids = cfg.get("material_ids") if isinstance(cfg, dict) else None
-    if not (isinstance(ids, list) and ids and all(isinstance(m, str) and m for m in ids)):
-        return None
-    return cfg
 
 
 def _child_entry_id(child, material_id: str) -> str | None:
@@ -120,35 +110,16 @@ def _child_entry_id(child, material_id: str) -> str | None:
     return None
 
 
-DEFAULT_ENTRY_URL = "/apps/materials/{entry_id}"
-
-
-def _entry_url_of(template: str | None):
-    """url_of(entry_id) for the figures' links, from the entry point's
-    ``entry_url`` template; None (no links) for an empty template."""
-    if not template:
-        return None
-
-    def url_of(entry_id: str) -> str:
-        return template.format(entry_id=entry_id)
-    return url_of
-
-
 class MaterialsParser(MatchingParser):
     def __init__(self, **kwargs):
         # parser-specific configuration (the entry point's options)
-        self.symmetry_engine = kwargs.pop("symmetry_engine", "auto")
-        self.knn_descriptor = kwargs.pop("knn_descriptor", "auto")
-        self.max_neighbors = int(kwargs.pop("max_neighbors", 0))
-        self.store_knn_config = bool(kwargs.pop("store_knn_config", True))
-        self.cache_dir = kwargs.pop("cache_dir", None)
-        self.species = kwargs.pop("species", "all")
-        from nomad_materials.data_processing.materials_db.layout import KNN_K
-        self.k = int(kwargs.pop("k", None) or KNN_K)
-        self.default_api = kwargs.pop("api", None) or CENTRAL_API
-        self.data_dir = kwargs.pop("data_dir", None)
-        self.source = kwargs.pop("source", "auto") or "auto"
-        self.entry_url = kwargs.pop("entry_url", DEFAULT_ENTRY_URL)
+        self.options = RunOptions.from_mapping(kwargs)
+        # the options as attributes, as before runner.py existed
+        for name in ("symmetry_engine", "knn_descriptor", "max_neighbors",
+                     "store_knn_config", "cache_dir", "species", "k", "data_dir",
+                     "source", "entry_url"):
+            setattr(self, name, getattr(self.options, name))
+        self.default_api = self.options.default_api
         self.make_calc = None          # tests inject a fake MBTR here
         # everything else MatchingParser understands (the matching regexes,
         # ...) is forwarded; unknown keys from the entry-point dict are dropped
@@ -168,85 +139,14 @@ class MaterialsParser(MatchingParser):
         return sorted(set(cfg["material_ids"]))
 
     def client(self, cfg: dict):
-        """Where the material entries are read from: the local data_dir if
-        set (no network), else the NOMAD API."""
-        source = self.source
-        if source == "auto":
-            source = "local" if self.data_dir else "api"
-        if source == "oasis":
-            from nomad_materials.data_processing.materials_db.oasis_source import (
-                NomadInternalSource,
-            )
-            return NomadInternalSource()
-        if source == "local":
-            if not self.data_dir:
-                raise ValueError("source='local' needs data_dir on the entry point")
-            from nomad_materials.data_processing.materials_db.local_source import (
-                LocalArchiveSource,
-            )
-            return LocalArchiveSource(self.data_dir)
-        if source != "api":
-            raise ValueError(f"unknown source {source!r} (auto, api, local, oasis)")
-        from nomad_materials.data_processing.materials_db.nomad_api import NomadClient
-        return NomadClient(cfg.get("api") or self.default_api)
+        """Where the material entries are read from (RunOptions.make_client);
+        tests replace this method."""
+        return self.options.make_client(cfg)
 
-    @staticmethod
-    def _check_local(client, cfg, max_per_material, warn, timer):
-        """Warnings for a config that asks for more than the local folder has."""
-        manifest = getattr(client, "manifest", None)
-        if manifest is None:
-            return
-        if cfg.get("api"):
-            timer.count_warning("api in config file ignored (local data)")
-            warn(f"'api' in the config file is ignored: entries are read from the "
-                 f"local folder {client.root}")
-        have = int(manifest.get("max_per_material", 0))
-        if have and (max_per_material == 0 or max_per_material > have):
-            timer.count_warning("max_per_material above the local data")
-            warn(f"max_per_material={max_per_material}, but {client.root} holds at "
-                 f"most {have} entries per material: the rest count as not returned")
-
-    def _work_dir(self, mainfile: str, cfg: dict, logger=None, timer=None):
-        """(work directory, shared directory or None).
-
-        The work directory (fetched archives) is persistent per config file
-        when cache_dir is set and writable, else temporary (a cache problem
-        never fails the processing). The shared directory is cache_dir
-        itself: the MBTR feature store and the materials registry of all
-        files; None without a usable cache_dir (then the store lives in the
-        work directory and only holds this file's materials)."""
-        if not self.cache_dir:
-            if timer is not None:
-                timer.count_warning("cache_dir not set")
-            if logger is not None:
-                logger.warning("cache_dir is not set on the parser entry point: "
-                               "nearest neighbours are only searched among the "
-                               "material_ids of this file")
-            return tempfile.TemporaryDirectory(prefix="nomad-materials-"), None
-        shared = Path(self.cache_dir).expanduser()
-        key = hashlib.sha1(str(Path(mainfile).resolve()).encode()).hexdigest()[:16]
-        path = shared / key
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-            probe = path / ".write-test"
-            probe.write_text("")
-            probe.unlink()
-        except OSError as exc:
-            if timer is not None:
-                timer.count_warning("cache_dir not usable")
-            if logger is not None:
-                logger.warning(f"cache_dir {self.cache_dir} is not usable ({exc}); "
-                               "running without cache: nearest neighbours are only "
-                               "searched among the material_ids of this file")
-            return tempfile.TemporaryDirectory(prefix="nomad-materials-"), None
-
-        class _Keep:                            # same interface as TemporaryDirectory
-            def __enter__(self_):
-                return str(path)
-
-            def __exit__(self_, *exc):
-                return False
-        return _Keep(), shared
+    def settings(self, cfg: dict):
+        """layout.MaterialsSettings from the entry point options and the
+        config file (CONFIG_SETTINGS only)."""
+        return self.options.settings(cfg)
 
     # ------------------------------------------------------------------ #
     def parse(self, mainfile, archive, logger=None, child_archives=None):
@@ -257,192 +157,33 @@ class MaterialsParser(MatchingParser):
             self._parse(mainfile, logger, child_archives, timer)
         finally:
             # also after a failure: the stages that ran are still reported.
-            # Timing must never fail the processing.
-            try:
-                if logger is not None:
-                    logger.info("pipeline timing summary", **timer.summary_fields())
-            except Exception as exc:  # noqa: BLE001
-                if logger is not None:
-                    logger.warning("pipeline timing summary failed", error=str(exc))
-
-    def settings(self, cfg: dict):
-        """layout.MaterialsSettings from the entry point options and the
-        config file (CONFIG_SETTINGS only)."""
-        from nomad_materials.data_processing.materials_db.layout import (
-            MaterialsSettings,
-        )
-        return MaterialsSettings.from_dict({
-            "species": self.species, "symmetry_engine": self.symmetry_engine,
-            "knn_descriptor": self.knn_descriptor, "max_neighbors": self.max_neighbors,
-            "store_knn_config": self.store_knn_config, "k": self.k,
-            **{key: cfg[key] for key in CONFIG_SETTINGS if key in cfg}})
+            runner.log_timing_summary(logger, timer)
 
     def _parse(self, mainfile, logger, child_archives, timer):
-        from nomad_materials.data_processing.materials_db.layout import MaterialsRoot
-        from nomad_materials.data_processing.materials_db.neighbours import (
-            compute_neighbours,
-        )
-        from nomad_materials.data_processing.materials_db.pipeline import (
-            EntryMBTR,
-            process_materials,
-        )
-
         with timer.stage("read_config"):
             cfg = read_config(mainfile)
         if cfg is None:
             if logger is not None:
                 logger.error("not a valid *.materials.json (needs a material_ids list)")
             return
-        ids = sorted(set(cfg["material_ids"]))
-
-        def log(msg):
-            if logger is not None:
-                logger.info(msg)
-
-        def warn(msg):
-            if logger is not None:
-                logger.warning(msg)
-
-        settings = self.settings(cfg)
-        log(f"materials query max_per_material={settings.max_per_material}"
-            + (" force_recompute" if settings.force_recompute else ""))
-        if "species" in cfg and cfg["species"] != self.species:
-            # a per-file species list would give the file its own feature
-            # store, and its materials would never meet those of other files
-            timer.count_warning("species in config file ignored")
-            warn(f"'species' in the config file is ignored: the species list is "
-                 f"fixed by the parser entry point ({self.species!r}) so that "
-                 "materials of all files are comparable")
-        if "k" in cfg and cfg["k"] != self.k:
-            # one k for every kNN-derived quantity of all files
-            timer.count_warning("k in config file ignored")
-            warn(f"'k' in the config file ({cfg['k']}) is ignored: k is fixed by "
-                 f"the parser entry point (k = {self.k}) so that all neighbour "
-                 "lists and kNN quantities use the same k")
-        make_calc = self.make_calc or EntryMBTR
-        # same as `with self._work_dir(...) as work:`, split so that creating
-        # and removing the (temporary) directory are timed as stages. The
-        # directory stays until the entries are built: without cache_dir the
-        # stores live in it.
-        with timer.stage("work_dir", cached=bool(self.cache_dir)):
-            work_dir, shared = self._work_dir(mainfile, cfg, logger, timer)
-            work = work_dir.__enter__()
-        try:
-            client = self.client(cfg)
-            self._check_local(client, cfg, settings.max_per_material, warn, timer)
-            if hasattr(client, "on_request"):
-                client.on_request = self._request_totals(timer)
-            root = MaterialsRoot(shared or Path(work) / "stores")
-            stale = self._prune(root, settings, ids, client, make_calc, log, warn,
-                                timer) if shared else set()
-            report = process_materials(
-                client, ids, root, settings, work=Path(work), make_calc=make_calc,
-                source=(getattr(client, "source", None) or cfg.get("api")
-                        or self.default_api), log=log, warn=warn, timer=timer)
-            not_downloaded = getattr(client, "not_downloaded", None)
-            if not_downloaded:
-                timer.count_warning("material_ids not in the local data")
-                warn(f"{len(not_downloaded)} material_ids are not in the local data "
-                     f"folder (download them first): {', '.join(not_downloaded[:10])}"
-                     + (" ..." if len(not_downloaded) > 10 else ""))
-            query = self._lists_to_compute(root, settings, report, stale, log, timer)
-            if query:
-                nb_report = compute_neighbours(
-                    root, settings, query_ids=query,
-                    make_calc=make_calc, log=log, timer=timer)
-                report.update(n_materials_in_store=nb_report["n_pool"],
-                              n_with_neighbours=nb_report.get("n_with_neighbours", 0))
-            if logger is not None:
-                logger.info("materials pipeline done", data=report)
-                if report.get("n_materials_in_store", 0) <= 1 and report["n_materials"]:
-                    logger.info("no other material in the feature store: this entry "
-                                "has no nearest neighbours yet")
-            self._write_entries(root, settings, make_calc, child_archives, logger, timer)
-        finally:
-            with timer.stage("work_dir_cleanup"):
-                work_dir.__exit__(None, None, None)
-
-    @staticmethod
-    def _lists_to_compute(root, settings, report, stale, log, timer) -> set:
-        """Materials of this file whose neighbour list must be computed now.
-
-        After a full run over all materials (graph_stats.py), its lists are
-        kept: same k, and the material's record not rebuilt since (a changed
-        MBTR always comes with a rebuilt record). Their entries then carry
-        knn_built == knn_graph_built. Everything else is computed against
-        the current pool, plus the lists the pruning invalidated."""
-        ids = set(report.get("with_mbtr") or ())
-        full = (root.graph_stats_meta(report["descriptor_hash"]).get("built")
-                if ids and report.get("descriptor_hash") else None)
-        keep = set()
-        if full:
-            lists = root.neighbours(report["descriptor_hash"]).get_many(ids)
-            records = root.records.get_many(ids)
-            keep = {m for m in ids
-                    if (lists.get(m) or {}).get("built") == full
-                    and (lists.get(m) or {}).get("k") == settings.k
-                    # whole seconds: built_at has no fraction
-                    and str((records.get(m) or {}).get("built_at", "~"))[:19]
-                    <= full[:19]}
-            if keep:
-                log(f"{len(keep)} neighbour lists kept from the full run of {full}")
-        timer.counts["neighbour_lists_from_full_run"] = len(keep)
-        return (ids - keep) | set(stale)
-
-    def _prune(self, root, settings, ids, client, make_calc, log, warn, timer):
-        """Remove materials whose entry was deleted from the shared stores
-        (maintenance.orphaned_materials); returns the materials whose
-        neighbour lists must be recomputed. Needs a client that can see the
-        installation's index (source 'oasis'); otherwise nothing is pruned."""
-        from nomad_materials.data_processing.materials_db.maintenance import (
-            orphaned_materials,
-            prune_materials,
-        )
-
-        exists = getattr(client, "existing_entries", None)
-        if exists is None:
-            return set()
-        with timer.stage("prune") as t:
-            orphans = orphaned_materials(root, ids, exists)
-            stale = prune_materials(root, settings, orphans, make_calc=make_calc)
-            t.update(n_pruned=len(orphans), n_stale_neighbour_lists=len(stale))
-        if orphans:
-            timer.count_warning("materials pruned from the shared stores")
-            warn(f"removed {len(orphans)} material(s) whose entry no longer exists "
-                 f"from the shared stores: {', '.join(sorted(orphans)[:10])}"
-                 + (" ..." if len(orphans) > 10 else "")
-                 + f"; recomputing {len(stale)} neighbour list(s) that named them")
-        return stale
-
-    def _write_entries(self, root, settings, make_calc, child_archives, logger, timer):
-        from nomad_materials.data_processing.materials_db.entries import (
-            build_entries,
-        )
-
         children = child_archives or {}
-        entry_ids = {m: _child_entry_id(c, m) for m, c in children.items()}
-        result = build_entries(root, settings, children, entry_ids=entry_ids,
-                               make_calc=make_calc, url_of=_entry_url_of(self.entry_url), logger=logger,
-                               timer=timer)
-        for mid in result["no_record"]:
-            timer.count_warning("no usable entries for material_id")
-            if logger is not None:
-                logger.warning(
-                    "no usable entries for this material_id in NOMAD "
-                    "(none found, or no conventional cell from NOMAD or MatID)",
-                    data=dict(material_id=mid))
+        runner.run_materials(
+            self.options, cfg, key=runner.work_key(mainfile),
+            make_client=self.client, archives=children,
+            entry_ids={m: _child_entry_id(c, m) for m, c in children.items()},
+            make_calc=self.make_calc, logger=logger, timer=timer)
 
-    @staticmethod
-    def _request_totals(timer):
-        """Totals per endpoint (requests, hits, bytes, duration) for the timing
-        summary; individual requests are not logged."""
-        def on_request(**fields):
-            acc = timer.counts.setdefault("api", {}).setdefault(
-                f"{fields['endpoint']} ({fields['required']})"
-                if fields["endpoint"] != "entries/query" else "entries/query",
-                {"n_requests": 0, "n_hits": 0, "response_bytes": 0, "duration_s": 0.0})
-            acc["n_requests"] += 1
-            acc["n_hits"] += fields["n_hits"]
-            acc["response_bytes"] += fields["response_bytes"]
-            acc["duration_s"] += fields["duration_s"]
-        return on_request
+    # kept for the tests (tests/test_pipeline_timing.py)
+    _request_totals = staticmethod(runner.request_totals)
+
+    # --------------------------------------------------------------------- #
+    def _build_entry(self, archive, mid, member_ids, structs, logger,
+                     knn_meta=None):
+        """Fill ``archive`` from an augmented-.db struct (entries.EntryBuilder;
+        used by the dummy-db tests)."""
+        from nomad_materials.data_processing.materials_db.entries import (
+            EntryBuilder,
+        )
+        EntryBuilder(self.symmetry_engine, self.knn_descriptor, self.max_neighbors,
+                     self.store_knn_config).build_entry(
+            archive, mid, member_ids, structs, logger, knn_meta)

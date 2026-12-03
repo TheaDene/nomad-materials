@@ -1,0 +1,198 @@
+"""NomadInternalSource with NOMAD's search, files and RequiredReader faked
+(no Elasticsearch, MongoDB or uploads needed), and the parser's choice of
+data source."""
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from nomad_materials.data_processing.materials_db import oasis_source
+from nomad_materials.data_processing.materials_db.local_source import (
+    MaterialsDataSource,
+    prune,
+)
+from nomad_materials.data_processing.materials_db.nomad_data import (
+    ARCHIVE_REQUIRED,
+    SYSTEM_REQUIRED,
+)
+from nomad_materials.data_processing.materials_db.oasis_source import (
+    NomadInternalSource,
+)
+
+AIMS = "electronicparsers:fhiaims_parser_entry_point"
+OWN = next(iter(oasis_source.EXCLUDED_PARSERS))
+
+
+def _archive(eid, uid, mid):
+    return {"metadata": {"entry_id": eid, "upload_id": uid, "mainfile": "aims.out"},
+            "results": {"material": {"material_id": mid, "elements": ["Si"],
+                                     "chemical_formula_hill": "Si2",
+                                     "symmetry": {"space_group_number": 227}}},
+            "run": [{"system": [{"is_representative": True,
+                                 "atoms": {"labels": ["Si", "Si"]}}],
+                     "calculation": [{"energy": 1.0}]}]}
+
+
+# entry_id -> (upload_id, material_id, parser_name); e9 is a MaterialsEntry
+ENTRIES = {
+    "e1": ("u1", "mA", AIMS), "e2": ("u1", "mA", AIMS), "e3": ("u2", "mB", AIMS),
+    "e4": ("u2", "mB", AIMS), "e5": ("u3", "mA", AIMS), "e9": ("u9", "mA", OWN),
+}
+NO_ARCHIVE = {"e4"}          # parse failed: in the index, no archive
+
+
+@pytest.fixture
+def nomad(monkeypatch, tmp_path):
+    """Fake search (with page_after pagination), UploadFiles and
+    RequiredReader; records the cwd at every archive read."""
+    import nomad.archive
+    import nomad.files
+    import nomad.infrastructure
+    import nomad.search
+    from nomad.config import config
+
+    monkeypatch.setattr(nomad.infrastructure, "elastic_client", object())
+    monkeypatch.setattr(nomad.infrastructure, "mongo_client", object())
+    monkeypatch.setattr(config.fs, "working_directory", str(tmp_path))
+    calls = SimpleNamespace(searches=[], read_cwd=[], closed=[])
+
+    def search(owner, user_id, query, pagination, required):
+        q = query                           # the API query model: a dict
+        calls.searches.append((owner, q, pagination.page_size))
+        ids = sorted(ENTRIES)
+        for key, value in q.items():
+            want = set(value["any"] if isinstance(value, dict) else
+                       getattr(value, "op", value))
+            if key == "entry_id":
+                ids = [e for e in ids if e in want]
+            elif key == "results.material.material_id":
+                ids = [e for e in ids if ENTRIES[e][1] in want]
+        after = pagination.page_after_value
+        ids = [e for e in ids if after is None or e > after]
+        page = ids[:pagination.page_size]
+        data = [{"entry_id": e, "upload_id": ENTRIES[e][0], "parser_name": ENTRIES[e][2],
+                 "results": {"material": {"material_id": ENTRIES[e][1]}}} for e in page]
+        more = len(ids) > len(page)
+        return SimpleNamespace(data=data, pagination=SimpleNamespace(
+            total=len(ids), next_page_after_value=page[-1] if more else None))
+
+    class Files:
+        def __init__(self, uid):
+            self.uid = uid
+
+        def read_archive(self, eid):
+            calls.read_cwd.append(os.getcwd())
+            if eid in NO_ARCHIVE:
+                raise KeyError(eid)
+            uid, mid, _ = ENTRIES[eid]
+            data = _archive(eid, uid, mid)
+
+            class _Ctx:
+                def __enter__(self_):
+                    return data
+
+                def __exit__(self_, *exc):
+                    return False
+            return _Ctx()
+
+        def close(self):
+            calls.closed.append(self.uid)
+
+    class Reader:
+        def __init__(self, required, user=None):
+            self.required = required
+
+        def read(self, archive, eid, uid):
+            return prune(archive, self.required)
+
+    monkeypatch.setattr(nomad.search, "search", search)
+    monkeypatch.setattr(nomad.files.UploadFiles, "get",
+                        staticmethod(lambda uid: None if uid == "gone" else Files(uid)))
+    monkeypatch.setattr(nomad.archive, "RequiredReader", Reader)
+    return calls
+
+
+def test_it_is_a_materials_data_source(nomad):
+    assert isinstance(NomadInternalSource(), MaterialsDataSource)
+
+
+def test_the_index_pages_through_all_hits_and_skips_materials_entries(nomad):
+    src = NomadInternalSource(page_size=2)
+    got = list(src.iter_index({"results.material.material_id": {"any": ["mA", "mB"]}}))
+    assert got == [("e1", "mA"), ("e2", "mA"), ("e3", "mB"), ("e4", "mB"),
+                   ("e5", "mA")]                      # e9 (MaterialsEntry) left out
+    assert src.n_requests == 3                        # 6 hits, pages of 2
+    assert all(owner is None for owner, _, _ in nomad.searches)
+
+
+def test_archives_come_back_pruned_in_order_without_missing_ones(nomad, tmp_path):
+    src = NomadInternalSource()
+    cwd = os.getcwd()
+    hits = src.fetch_archives(["e5", "e4", "e1", "nope"])
+    assert [h["entry_id"] for h in hits] == ["e5", "e1"]      # e4 no archive
+    archive = hits[0]["archive"]
+    assert archive == prune(_archive("e5", "u3", "mA"), ARCHIVE_REQUIRED)
+    assert "run" not in archive and "mainfile" not in archive["metadata"]
+    # upload files are opened from NOMAD's working directory (relative
+    # storage paths), and the caller's directory is restored afterwards
+    assert set(nomad.read_cwd) == {str(tmp_path)}
+    assert os.getcwd() == cwd
+    assert sorted(nomad.closed) == ["u1", "u2", "u3"]
+
+
+def test_systems_use_the_system_template(nomad):
+    src = NomadInternalSource()
+    (hit,) = src.fetch_systems(["e1"])
+    assert hit["archive"] == prune(_archive("e1", "u1", "mA"), SYSTEM_REQUIRED)
+    assert hit["archive"]["run"][0]["system"][0]["is_representative"] is True
+    assert "calculation" not in hit["archive"]["run"][0]
+
+
+def test_requests_are_reported_like_api_requests(nomad):
+    src = NomadInternalSource()
+    seen = []
+    src.on_request = lambda **f: seen.append(f)
+    list(src.iter_index({"results.material.material_id": {"any": ["mB"]}}))
+    src.fetch_archives(["e3"])
+    assert [f["endpoint"] for f in seen] == ["entries/query", "entries/archive/query"]
+    assert [f["n_hits"] for f in seen] == [2, 1]
+    assert seen[1]["required"] == "archive"
+
+
+@pytest.mark.parametrize("options, expected", [
+    ({}, "NomadClient"),
+    ({"data_dir": "DATA"}, "LocalArchiveSource"),
+    ({"source": "oasis", "data_dir": "DATA"}, "NomadInternalSource"),
+    ({"source": "api", "data_dir": "DATA"}, "NomadClient"),
+])
+def test_the_parser_picks_its_source(nomad, monkeypatch, tmp_path, options, expected):
+    from nomad_materials.data_processing.materials_db import local_source
+    from nomad_materials.parsers.materials_parser import MaterialsParser
+
+    monkeypatch.setattr(local_source.LocalArchiveSource, "__init__",
+                        lambda self, root: None)
+    parser = MaterialsParser(**options)
+    assert type(parser.client({})).__name__ == expected
+
+
+def test_the_parser_refuses_an_unknown_source(nomad):
+    from nomad_materials.parsers.materials_parser import MaterialsParser
+
+    with pytest.raises(ValueError, match="unknown source"):
+        MaterialsParser(source="ftp").client({})
+    with pytest.raises(ValueError, match="needs data_dir"):
+        MaterialsParser(source="local").client({})
+
+
+def test_figure_links_follow_the_entry_url_template():
+    from nomad_materials.parsers.materials_parser import (
+        DEFAULT_ENTRY_URL,
+        _entry_url_of,
+    )
+
+    assert _entry_url_of(DEFAULT_ENTRY_URL)("E1") == "/apps/materials/E1"
+    assert _entry_url_of("https://x.org/gui/v2/apps/materials/{entry_id}")("E1") \
+        == "https://x.org/gui/v2/apps/materials/E1"
+    assert _entry_url_of("") is None

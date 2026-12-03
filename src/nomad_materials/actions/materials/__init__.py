@@ -1,0 +1,99 @@
+"""The materials action (NOMAD Actions layout: actions/<action>/{__init__,
+activities, workflows, models}.py; entry point ``materials_action``).
+
+``MaterialsAction`` runs the materials pipeline (materials_db/runner.py) on a
+Temporal CPU worker and writes one Materials entry per material_id into a new
+upload. It replaces the parser (parsers/) once the side-by-side comparison
+passes; see ACTION_PLAN.md. The workflow and the activities are imported in
+``load()`` only.
+"""
+from nomad.actions import TaskQueue
+from pydantic import Field
+from temporalio import workflow
+
+from nomad_materials.pipeline_options import PipelineOptions
+
+# This package is the parent of workflows.py, so Temporal's workflow sandbox
+# imports it again for every workflow run. nomad.config cannot be imported in
+# the sandbox (it pulls in httpx, which subclasses urllib.request.Request), so
+# it is passed through: the sandbox uses the worker's already imported module.
+# Outside a sandbox this is a no-op.
+with workflow.unsafe.imports_passed_through():
+    from nomad.config.models.plugins import ActionEntryPoint
+
+
+class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
+    # the pipeline options (symmetry_engine, ..., k, species) come from
+    # pipeline_options.PipelineOptions, shared with the parser entry point
+
+    task_queue: str = Field(
+        default=TaskQueue.CPU, description='Determines the task queue for this action'
+    )
+    cache_dir: str | None = Field(
+        None,
+        description='Shared directory for the MBTR feature store, the materials '
+                    'stores and the fetched archives of ALL runs. Must be one '
+                    'directory every CPU worker can reach. Unset: '
+                    '<action artifacts dir>/materials/stores.',
+    )
+    # --- how a run is cut up and scheduled --------------------------------- #
+    chunk_size: int = Field(
+        500, ge=1,
+        description='material_ids per chunk. A chunk is the unit of work of the '
+                    'fetch, compute and entry activities, and of resuming.',
+    )
+    max_parallel: int = Field(
+        1, ge=1,
+        description='Chunks computed at the same time (records, representatives, '
+                    'MBTR). Fetching is always one chunk at a time (shared disk). '
+                    '1 = everything sequential.',
+    )
+    chunks_per_history: int = Field(
+        50, ge=1,
+        description='Chunks handled before the workflow continues as new, to keep '
+                    'the Temporal event history small.',
+    )
+    fetch_min_interval_s: float = Field(
+        0.0, ge=0,
+        description='Minimum seconds between two fetch requests (throttle for the '
+                    'NOMAD API or a shared file system). 0 = no throttle.',
+    )
+    # --- Temporal timeouts and retries ------------------------------------- #
+    activity_timeout_s: int = Field(
+        6 * 3600, ge=1,
+        description='start_to_close timeout of one activity (one chunk), seconds.',
+    )
+    heartbeat_timeout_s: int = Field(
+        600, ge=1,
+        description='An activity that sends no heartbeat for this long is '
+                    'considered lost and retried, seconds.',
+    )
+    max_attempts: int = Field(
+        3, ge=1,
+        description='Attempts per activity before the run fails (Temporal retries '
+                    'forever by default). A failed run can be resumed.',
+    )
+    poll_interval_s: int = Field(
+        30, ge=1,
+        description='Seconds between two checks of the upload processing.',
+    )
+
+    def load(self):
+        from nomad.actions.action import Action
+
+        from nomad_materials.actions.materials.activities import ACTIVITIES
+        from nomad_materials.actions.materials.workflows import MaterialsWorkflow
+
+        return Action(
+            task_queue=self.task_queue,
+            workflow=MaterialsWorkflow,
+            activities=list(ACTIVITIES),
+        )
+
+
+materials_action = MaterialsActionEntryPoint(
+    name='MaterialsAction',
+    description='Runs the materials pipeline for a list of material_ids (entries '
+                'from NOMAD, representative structure, MBTR, nearest neighbors) '
+                'and writes one Materials entry per material_id into a new upload.',
+)

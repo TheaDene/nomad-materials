@@ -1,0 +1,215 @@
+"""The materials action entry point and models (ACTION_PLAN.md steps 2-3):
+it loads, its workflow imports in Temporal's sandbox, NOMAD builds the
+expected start form, the input becomes a valid materials config, and its
+options are the pipeline's options."""
+import asyncio
+import re
+from importlib.metadata import EntryPoint
+
+import pytest
+
+pytest.importorskip("temporalio")
+pytest.importorskip("nomad")
+from pydantic import ValidationError  # noqa: E402
+
+ENTRY_POINT = "nomad_materials.actions.materials:materials_action"
+
+# ACTION_PLAN.md step 5; snake_case verb_noun, input model <CamelCase>Input
+PLANNED_ACTIVITIES = [
+    "prepare_run", "fetch_chunk", "compute_chunk", "compute_neighbors",
+    "create_upload", "build_entries_chunk", "start_processing",
+    "get_processing_status", "finalize_run",
+]
+
+
+@pytest.fixture(scope="module")
+def entry_point():
+    # loaded the way NOMAD loads plugin entry points (pyproject.toml value)
+    return EntryPoint(name="materials_action", value=ENTRY_POINT,
+                      group="nomad.plugin").load()
+
+
+def test_pyproject_registers_the_entry_point():
+    from pathlib import Path
+
+    import tomllib
+
+    pyproject = tomllib.loads(
+        (Path(__file__).parents[2] / "pyproject.toml").read_text())
+    assert pyproject["project"]["entry-points"]["nomad.plugin"][
+        "materials_action"] == ENTRY_POINT
+
+
+def test_entry_point_loads_an_action_on_the_cpu_queue(entry_point):
+    from nomad.actions import TaskQueue
+    from nomad.actions.action import Action
+
+    from nomad_materials.actions.materials import MaterialsActionEntryPoint
+    from nomad_materials.actions.materials.workflows import MaterialsWorkflow
+
+    assert isinstance(entry_point, MaterialsActionEntryPoint)
+    assert entry_point.name == "MaterialsAction"
+    action = entry_point.load()
+    assert isinstance(action, Action)
+    assert action.task_queue == TaskQueue.CPU == entry_point.task_queue
+    assert action.workflow is MaterialsWorkflow
+    assert action.activities == []                 # step 5
+
+
+def test_workflow_runs_in_the_temporal_sandbox():
+    """The sandbox re-imports actions/materials/__init__.py (the workflow's
+    parent package): it must not import nomad.config itself."""
+    from temporalio import workflow
+    from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner
+
+    from nomad_materials.actions.materials.workflows import (
+        WORKFLOW_NAME,
+        MaterialsWorkflow,
+    )
+
+    defn = workflow._Definition.must_from_class(MaterialsWorkflow)
+    assert defn.name == WORKFLOW_NAME == ENTRY_POINT
+
+    async def prepare():               # raises if an import is restricted
+        SandboxedWorkflowRunner().prepare_workflow(defn)
+    asyncio.run(prepare())
+
+
+def test_start_form(entry_point):
+    from nomad.actions.plugin_adapter import _get_param_schema
+
+    from nomad_materials.actions.materials.workflows import MaterialsWorkflow
+
+    schema = _get_param_schema(MaterialsWorkflow.run, entry_point=entry_point)
+    # user_id is filled in by NOMAD, position is internal
+    assert set(schema["properties"]) == {
+        "material_ids", "max_per_material", "query", "min_samples",
+        "force_recompute", "ego_graph_two_hops", "resume_run_id"}
+    assert schema.get("required", []) == []        # ids or resume: validator
+
+
+def test_nomad_validates_the_start_input(entry_point, monkeypatch):
+    """validate_action_arg (NOMAD's API) accepts a form submission."""
+    from nomad.actions import plugin_adapter
+
+    monkeypatch.setattr(plugin_adapter, "get_actions",
+                        lambda: {ENTRY_POINT: entry_point})
+    data = plugin_adapter.validate_action_arg(
+        ENTRY_POINT, {"user_id": "u", "material_ids": ["m1"]})
+    assert data.material_ids == ["m1"]
+
+
+@pytest.mark.parametrize("ids", [[], [""], ["  "]])
+def test_input_rejects_empty_material_ids(ids):
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    with pytest.raises(ValidationError):
+        MaterialsWorkflowInput(user_id="u", material_ids=ids)
+
+
+def test_resume_needs_no_material_ids():
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    data = MaterialsWorkflowInput(user_id="u", resume_run_id="run-1")
+    assert data.material_ids == []
+
+
+@pytest.mark.parametrize("run_id", ["../x", "a/b", ".", "", "x" * 65])
+def test_run_ids_cannot_leave_the_runs_directory(run_id):
+    from nomad_materials.actions.materials.models import (
+        FetchChunkInput,
+        MaterialsWorkflowInput,
+    )
+
+    with pytest.raises(ValidationError):
+        MaterialsWorkflowInput(user_id="u", resume_run_id=run_id)
+    with pytest.raises(ValidationError):
+        FetchChunkInput(run_id=run_id, chunk_index=0)
+
+
+def test_input_is_a_materials_config():
+    """to_config() is exactly the settings a *.materials.json may set, with
+    the pipeline's defaults."""
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+    from nomad_materials.data_processing.materials_db.layout import (
+        MaterialsSettings,
+    )
+    from nomad_materials.data_processing.materials_db.runner import (
+        CONFIG_SETTINGS,
+        RunOptions,
+        check_config,
+    )
+
+    data = MaterialsWorkflowInput(user_id="u", material_ids=[" m1 ", "m2"])
+    cfg = data.to_config()
+    assert check_config(cfg) is cfg
+    assert cfg["material_ids"] == ["m1", "m2"]
+    assert set(cfg) == {"material_ids", *CONFIG_SETTINGS}
+    assert RunOptions().settings(cfg) == MaterialsSettings()
+
+
+def test_activity_input_models_follow_the_naming():
+    from nomad_materials.actions.materials import models
+
+    for name in PLANNED_ACTIVITIES:
+        assert re.fullmatch(r"[a-z]+(_[a-z]+)+", name), name
+        model = "".join(part.capitalize() for part in name.split("_")) + "Input"
+        assert issubclass(getattr(models, model), models.RunInput), model
+
+
+def test_continue_as_new_input_carries_no_ids():
+    """The workflow continues as new with the run id only; where to continue
+    comes from prepare_run (read from disk), not from the input."""
+    from nomad_materials.actions.materials.models import (
+        MaterialsWorkflowInput,
+        PrepareRunOutput,
+    )
+
+    data = MaterialsWorkflowInput(user_id="u", resume_run_id="r1")
+    assert data.material_ids == []
+    again = MaterialsWorkflowInput.model_validate_json(data.model_dump_json())
+    assert again == data                     # survives the pydantic converter
+    out = PrepareRunOutput(n_chunks=200, resumed=True, phase="materials",
+                           next_chunk=50)
+    assert PrepareRunOutput.model_validate_json(out.model_dump_json()) == out
+
+
+@pytest.mark.parametrize("extra", [
+    {"position": {"run_id": "r1", "phase": "entries", "next_chunk": 5,
+                  "n_chunks": 9}},
+    {"phase": "entries"},
+    {"upload_id": "someone-elses-upload"},
+])
+def test_users_cannot_set_internal_fields(entry_point, monkeypatch, extra):
+    """No internal field in the form NOMAD generates, and a submission that
+    adds one is refused by NOMAD's own validation (validate_action_arg)."""
+    from nomad.actions import plugin_adapter
+
+    from nomad_materials.actions.materials.workflows import MaterialsWorkflow
+
+    schema = plugin_adapter._get_param_schema(MaterialsWorkflow.run,
+                                              entry_point=entry_point)
+    assert not set(extra) & set(schema["properties"])
+    monkeypatch.setattr(plugin_adapter, "get_actions",
+                        lambda: {ENTRY_POINT: entry_point})
+    with pytest.raises(ValidationError):
+        plugin_adapter.validate_action_arg(
+            ENTRY_POINT, {"user_id": "u", "material_ids": ["m1"], **extra})
+
+
+def test_options_are_the_pipeline_options(entry_point):
+    """Every pipeline option of the action reaches runner.RunOptions, and the
+    parser and the action offer the same ones."""
+    import dataclasses
+
+    from nomad_materials.data_processing.materials_db.runner import RunOptions
+    from nomad_materials.parsers import materials_parser_entry_point
+    from nomad_materials.pipeline_options import PipelineOptions
+
+    names = {f.name for f in dataclasses.fields(RunOptions)}
+    assert names == set(PipelineOptions.model_fields)
+    assert names <= set(type(entry_point).model_fields)
+    assert names <= set(type(materials_parser_entry_point).model_fields)
+    opts = RunOptions.from_mapping(entry_point.model_copy(
+        update={"k": 3, "cache_dir": "/x"}).model_dump())
+    assert (opts.k, opts.cache_dir, opts.species) == (3, "/x", "all")

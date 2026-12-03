@@ -1,0 +1,180 @@
+"""Inputs and outputs of the materials workflow and its activities.
+
+NOMAD builds the start form from ``MaterialsWorkflowInput``'s JSON schema
+(``user_id`` is hidden and filled with the logged-in user) and validates the
+submitted dict against it. Every field of the input is therefore settable by
+the user: there are no hidden internal fields, and unknown keys are refused.
+Pydantic only: this module is imported inside the Temporal workflow sandbox.
+
+Temporal never carries material_id lists except once, in the start input and
+in ``PrepareRunInput``: prepare_run writes the chunks to the run directory and
+every later activity gets only ``run_id`` (and ``chunk_index``). The
+workflow continues as new with ``resume_run_id`` only; ``prepare_run`` then
+reads from the run directory where to continue (``PrepareRunOutput``).
+"""
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+MaterialId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+# a run_id names a directory: no path separators or dots
+RunId = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
+
+# Phases of a run, in order. Only 'materials' (fetch + compute) and 'entries'
+# loop over chunks and can continue as new in the middle.
+Phase = Literal['materials', 'neighbors', 'entries', 'processing', 'finalize']
+
+
+# --------------------------------------------------------------------------- #
+# workflow
+# --------------------------------------------------------------------------- #
+class BaseWorkflowInput(BaseModel):
+    """Base of action inputs (NOMAD Actions docs). The docs' version also
+    requires ``upload_id``; this action creates its upload itself, so there
+    is none to give."""
+    user_id: str = Field(
+        description='The user who starts the action (filled in by NOMAD).',
+    )
+
+
+class MaterialsWorkflowInput(BaseWorkflowInput):
+    # a submission with any other key (e.g. a guessed internal field) fails
+    model_config = ConfigDict(extra='forbid')
+
+    material_ids: list[MaterialId] = Field(
+        default_factory=list,
+        description='NOMAD material_ids to build Materials entries for. '
+                    'Required unless resume_run_id is given.',
+    )
+    max_per_material: int = Field(
+        200, ge=0,
+        description='Entries sampled per material (0 = all of them).',
+    )
+    query: dict[str, Any] = Field(
+        default_factory=dict,
+        description='Extra NOMAD search filters for the entries of these '
+                    'materials, e.g. {"results.material.structural_type": "bulk"}. '
+                    'With source "local" it must be the query the folder was '
+                    'downloaded with.',
+    )
+    min_samples: int = Field(
+        10, ge=1,
+        description='DBSCAN min_samples of the representative selection.',
+    )
+    force_recompute: bool = Field(
+        False,
+        description='Compute records and MBTRs again even if the stored ones '
+                    'were computed from the same entries and settings.',
+    )
+    ego_graph_two_hops: bool = Field(
+        False,
+        description="Also draw the neighbors' neighbors in the nearest-neighbor "
+                    'figure of each entry.',
+    )
+    resume_run_id: RunId | None = Field(
+        None,
+        description='Continue this earlier run instead of starting a new one. '
+                    'material_ids and settings may be left out; if given, they '
+                    "must be the run's (refused otherwise).",
+    )
+    @model_validator(mode='after')
+    def _ids_or_resume(self):
+        if not self.material_ids and not self.resume_run_id:
+            raise ValueError('material_ids is required unless resume_run_id is given')
+        return self
+
+    def to_config(self) -> dict:
+        """The run as a *.materials.json dict (runner.check_config /
+        RunOptions.settings)."""
+        return {
+            'material_ids': list(self.material_ids),
+            'max_per_material': self.max_per_material,
+            'query': dict(self.query),
+            'min_samples': self.min_samples,
+            'force_recompute': self.force_recompute,
+            'ego_graph_two_hops': self.ego_graph_two_hops,
+        }
+
+
+class MaterialsWorkflowOutput(BaseModel):
+    run_id: RunId
+    upload_id: str | None = None
+    n_materials: int = 0
+    n_entries: int = 0
+    n_failures: int = 0
+    failures_file: str | None = None
+
+
+# --------------------------------------------------------------------------- #
+# activities: one <ActivityName>Input per activity
+# --------------------------------------------------------------------------- #
+class RunInput(BaseModel):
+    run_id: RunId
+
+
+class ChunkInput(RunInput):
+    chunk_index: int = Field(ge=0)
+
+
+class PrepareRunInput(RunInput):
+    """New run: run_id is the new id. Resume: run_id = resume_run_id."""
+    workflow_input: MaterialsWorkflowInput
+
+
+class CreateUploadInput(RunInput):
+    pass
+
+
+class FetchChunkInput(ChunkInput):
+    pass
+
+
+class ComputeChunkInput(ChunkInput):
+    pass
+
+
+class ComputeNeighborsInput(RunInput):
+    pass
+
+
+class BuildEntriesChunkInput(ChunkInput):
+    pass
+
+
+class StartProcessingInput(RunInput):
+    pass
+
+
+class GetProcessingStatusInput(RunInput):
+    pass
+
+
+class FinalizeRunInput(RunInput):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# activity outputs (small: counts and states only)
+# --------------------------------------------------------------------------- #
+class PrepareRunOutput(BaseModel):
+    """The run's size and, for a resumed run, where to continue: the first
+    phase not finished and its first chunk not done (read from the done
+    markers in the run directory)."""
+    n_chunks: int = Field(ge=0)
+    resumed: bool = False
+    phase: Phase = 'materials'
+    next_chunk: int = Field(0, ge=0)
+
+
+class ChunkOutput(BaseModel):
+    """Result of fetch_chunk, compute_chunk and build_entries_chunk."""
+    n_materials: int = 0
+    n_failed: int = 0
+    skipped: bool = False          # output existed already (resume, retry)
+
+
+class GetProcessingStatusOutput(BaseModel):
+    done: bool
+    failed: bool = False
+    n_entries: int = 0
+    message: str = ''

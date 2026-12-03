@@ -132,3 +132,6 @@ dmypy.json
 # local notes / mockups
 Mockup_material_overview.png
 materials_page_wireframe.md
+
+# downloaded NOMAD archive data (materials_db/download.py)
+local_data/
