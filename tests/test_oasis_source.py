@@ -15,7 +15,6 @@ from nomad_materials.data_processing.materials_db.local_source import (
 )
 from nomad_materials.data_processing.materials_db.nomad_data import (
     ARCHIVE_REQUIRED,
-    SYSTEM_REQUIRED,
 )
 from nomad_materials.data_processing.materials_db.oasis_source import (
     NomadInternalSource,
@@ -29,7 +28,10 @@ def _archive(eid, uid, mid):
     return {"metadata": {"entry_id": eid, "upload_id": uid, "mainfile": "aims.out"},
             "results": {"material": {"material_id": mid, "elements": ["Si"],
                                      "chemical_formula_hill": "Si2",
-                                     "symmetry": {"space_group_number": 227}}},
+                                     "symmetry": {"space_group_number": 227},
+                                     "topology": [{
+                                         "label": "original",
+                                         "atoms_ref": "/run/0/system/0/atoms"}]}},
             "run": [{"system": [{"is_representative": True,
                                  "atoms": {"labels": ["Si", "Si"]}}],
                      "calculation": [{"energy": 1.0}]}]}
@@ -134,7 +136,10 @@ def test_archives_come_back_pruned_in_order_without_missing_ones(nomad, tmp_path
     assert [h["entry_id"] for h in hits] == ["e5", "e1"]      # e4 no archive
     archive = hits[0]["archive"]
     assert archive == prune(_archive("e5", "u3", "mA"), ARCHIVE_REQUIRED)
-    assert "run" not in archive and "mainfile" not in archive["metadata"]
+    assert "mainfile" not in archive["metadata"]
+    # run[0].system[-1] only: its flag and atoms
+    assert archive["run"] == [{"system": [{"is_representative": True,
+                                           "atoms": {"labels": ["Si", "Si"]}}]}]
     # upload files are opened from NOMAD's working directory (relative
     # storage paths), and the caller's directory is restored afterwards
     assert set(nomad.read_cwd) == {str(tmp_path)}
@@ -142,12 +147,17 @@ def test_archives_come_back_pruned_in_order_without_missing_ones(nomad, tmp_path
     assert sorted(nomad.closed) == ["u1", "u2", "u3"]
 
 
-def test_systems_use_the_system_template(nomad):
+def test_one_archive_read_per_entry_includes_the_last_system(nomad):
+    """No separate system request: the topology and run[0].system[-1] (the
+    original when flagged is_representative) come with one archive read."""
     src = NomadInternalSource()
-    (hit,) = src.fetch_systems(["e1"])
-    assert hit["archive"] == prune(_archive("e1", "u1", "mA"), SYSTEM_REQUIRED)
-    assert hit["archive"]["run"][0]["system"][0]["is_representative"] is True
-    assert "calculation" not in hit["archive"]["run"][0]
+    assert not hasattr(src, "fetch_systems")
+    (hit,) = src.fetch_archives(["e1"])
+    (orig,) = hit["archive"]["results"]["material"]["topology"]
+    assert orig == {"label": "original", "atoms_ref": "/run/0/system/0/atoms"}
+    run = hit["archive"]["run"]
+    assert len(run) == 1 and set(run[0]) == {"system"}       # no calculation
+    assert set(run[0]["system"][0]) == {"is_representative", "atoms"}
 
 
 def test_requests_are_reported_like_api_requests(nomad):

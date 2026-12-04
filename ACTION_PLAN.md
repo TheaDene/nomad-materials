@@ -1,6 +1,8 @@
 # Replacing the materials parser by a NOMAD Action
 
-Status 2026-12-03: steps 1–3 done (branch `materials-action`). Steps 4–11 open.
+Status 2026-12-04: steps 1–3 committed (branch `materials-action`); step 4
+(topology rule + NOMAD 1.0.0 fallback) implemented, not committed, waiting for
+review. Steps 5–11 open.
 
 ## Approach
 
@@ -23,14 +25,24 @@ Decisions (2026-12-03):
 3. Sequential for now, structured for parallelism (`max_parallel`, default 1).
 4. The parser stays until the side-by-side comparison on si1k passes, then
    is removed in a separate change.
-5. Structure and symmetry per entry from the archive; MatID only as a whole
-   fallback (step 4). `normalize` never runs MatID (step 8).
+5. Both structures from `results.material.topology` (by label): the
+   conventional cell (atoms + Wyckoff sets) from the archive, else MatID on
+   the "original" as a whole; never mixed. Entries without topology (NOMAD
+   1.0.0): MatID on the flagged `run[0].system[-1]` (step 4, 2026-12-04;
+   replaces the run[-1].system[-1] / structure_conventional approach).
+   `normalize` never runs MatID (step 8).
 6. Naming as in the NOMAD Actions docs (`nomad_example.actions.myaction:my_action`).
 7. `symmetry_engine` and its spglib fallback stay unchanged until the si1k
    comparison has passed.
 8. `BaseWorkflowInput` without `upload_id`: follows the installed NOMAD code.
 9. No hidden fields in the start input (a user could set them): resume
    position is read from disk.
+10. MBTR stays on the conventional cell; the primitive cell is decided
+    later from the si1k timing (step 4).
+11. Feature-store key: `mbtr.config_hash` = species, MBTR and filter
+    settings, the hand-bumped `DESCRIPTOR_VERSION` and the dscribe version;
+    never the nomad-materials package version (tested in
+    tests/test_mbtr_k3.py). Per row: entry id + structure hash.
 
 ## Naming
 
@@ -144,32 +156,195 @@ action_artifacts_dir()/materials/
      schema, NOMAD's `validate_action_arg`, validation, run_id safety,
      `to_config`, naming, continue-as-new input, no settable internal fields.
 
-4. **Split `process_materials` into fetch and compute.**
-   - **fetch** (I/O only; must stay serial in production: shared disk). Index
-     query, fingerprint check, then ONE archive read per entry, with one
-     `required` spec for:
-     `results.properties.structures.structure_conventional` (incl. its
-     `wyckoff_sets`), `results.material.symmetry` and
-     `run[-1].system[-1].atoms`. No second `run.system` request any more.
-     Throttle: `fetch_min_interval_s`. (Check that the API, the oasis source
-     and the local download all serve `run[-1].system[-1]` with this spec.)
-   - **compute** (CPU only; parallel). Per entry (`run[-1].system[-1].atoms`
-     is only MatID's input, never a condition for the archive values):
-     - conventional cell, Wyckoff sets and symmetry all in the archive →
-       all three from the archive, `structure_source = 'archive'`;
-     - any of them missing, atoms present → MatID `SymmetryAnalyzer` on the
-       atoms; cell, symmetry AND Wyckoff sets all from MatID (never mixed
-       with archive values), `structure_source = 'matid'`;
-     - any of them missing and no atoms → `failures.jsonl`, entry skipped;
+4. **Split `process_materials` into fetch and compute** (done, topology
+   rule 2026-12-04; not committed, waiting for review).
+   - **`pipeline.fetch_materials`** (I/O only; serial in production). Index
+     query, fingerprint check, then ONE archive read per entry
+     (`nomad_data.ARCHIVE_REQUIRED`): `results.material` (topology: label,
+     atoms, `atoms_ref` as the reference string, symmetry incl.
+     `wyckoff_sets`; symmetry, material_id, formula, elements) and
+     `run[0].system[-1]` (only that system: `is_representative` and atoms).
+     No `results.properties.structures`. Nothing is computed.
+   - **Why `run[0].system[-1]` and not the resolved `atoms_ref`:** the
+     "original" is NOMAD's representative system (`repr_system.atoms`, the
+     run[0] system flagged `is_representative`; normalizing/topology.py,
+     results.py). A `required` template cannot select "the flagged system".
+     With `run[0]` in the template the API also no longer places a resolved
+     `atoms_ref` at its index (checked live: the hit's `run[0].system` holds
+     only the sliced system), so references cannot be followed by index.
+     The original's atoms are therefore: inline, or behind `atoms_ref` if the
+     hit holds the target (local data with a sub-template, tests), else
+     `run[0].system[-1]` when it is flagged `is_representative` (then it IS
+     the original). Cost: one extra system's atoms per entry also for
+     entries that take the archive path (~1 kB for a 4-atom cell). Throttle: `fetch_entries(min_interval_s=...)`. Returns a
+     plain JSON fetch result; fetched entries stay in the work directory
+     (`fetched.jsonl`, `FETCH_VERSION` 3).
+   - **Topology entries by label**, not index: "original" (expected
+     `[0]`), "conventional cell" (expected `[-1]`). Another position is
+     flagged per entry (`topology_order_unexpected`) and logged once per run.
+   - **`results.material.symmetry` vs the conventional cell's symmetry**
+     (space group number/symbol, fields both have): a disagreement is
+     flagged per entry, logged, and listed in the report
+     (`symmetry_disagreements`); not resolved (the conventional cell's is
+     used).
+   - **`pipeline.compute_materials`** (CPU only; parallel), from that result
+     and the same work directory. Per entry (`nomad_data.resolve_structure`):
+     - conventional cell with atoms AND `symmetry.wyckoff_sets` → cell,
+       symmetry and Wyckoff sets from it, `structure_source = 'archive'`;
+     - otherwise, an "original" with atoms → MatID on the original atoms;
+       cell, symmetry AND Wyckoff sets all from MatID (never mixed),
+       `structure_source = 'matid'`; cached per entry with
+       `material_ids.cell_method()` (`matid_structures.jsonl`);
+     - **no topology at all** (NOMAD 1.0.0) → MatID on
+       `run[0].system[-1].atoms` when that system is flagged
+       `is_representative` or carries no flag; `structure_source = 'matid'`.
+       Flagged `False` (another system is the representative): a failure,
+       since one request cannot fetch it (0 of 29 observed). Options if it
+       ever matters: a second request for those entries only (all systems'
+       flags, then the flagged one), or accept the failure;
+     - `matid_input` per entry says which atoms MatID got (topology
+       original / run[0].system[-1] (is_representative) / (no flag));
+     - neither → a failure, entry skipped;
      - then grouping, representative, record, MBTR.
-   - `process_materials` = fetch + compute, so the parser and tests stay.
-   - The record's symmetry (`records.make_record`, `symmetry_engine` with
-     its spglib fallback) stays as it is until the si1k comparison has
-     passed (decision 7). The MatID fallback uses the last system of the
-     last run from the same archive read instead of a second `run.system`
-     request.
-   - Per-material failures go to `failures.jsonl`; a chunk does not fail
-     because of one material.
+     Topology positions and lattice vectors are SI (m) → Angstrom.
+   - `process_materials` = fetch + compute (the parser and tests use it).
+   - Failures do not stop the run: report key `failures`, a list of
+     `{material_id, entry_id, stage, reason}` (stages fetch, structure,
+     representative, record, material, mbtr). Step 5 writes them to
+     `failures.jsonl`.
+   - `structure_source` is stored per fetched entry, per resolved entry and
+     in the record (`record["structure"]`: `structure_source`, `symmetry`,
+     `wyckoff_sets` of the representative entry). `RECORD_VERSION` 5:
+     older records are rebuilt on the next run (MBTRs reused where the
+     structure is the same).
+   - The record's own symmetry (`records.make_record`, `symmetry_engine`
+     with its spglib fallback) is unchanged (decision 7).
+   - **Sources.** API and Oasis resolve `atoms_ref` themselves (NOMAD's
+     RequiredReader). `local_source.prune` does the same for stored data
+     (keeps the reference, places the target at its path), so local hits
+     look like API hits. `DOWNLOAD_REQUIRED` = `ARCHIVE_REQUIRED` + the
+     material-id check's `run[0]` systems. Folders downloaded without the
+     topology are refused (`LocalDataError`): **`local_data/si10k`**
+     (10,000 materials, 108,844 archives) and **`local_data/alexandria`**
+     (100 materials, 2,000 archives) must be downloaded again into new
+     folders. (`raw100`, `raw_si100`, `si10k_runs` are not download folders.)
+   - **Investigation 1** (live API, the 200 sampled entries of the first 20
+     si10k materials, 2026-12-04):
+
+     | nomad_version | entries | processed | archive | matid | none |
+     |---|---|---|---|---|---|
+     | 1.3.7 | 75 | 2024-10 .. 2024-12 | 75 | 0 | 0 |
+     | 1.2.0rc1.dev228 | 69 | 2023-06 | 69 | 0 | 0 |
+     | 1.0.0 | 29 | 2021-12 .. 2022-01 | 0 | 0 | 29 |
+     | 1.2.1.dev92 | 11 | 2023-09 | 11 | 0 | 0 |
+     | 1.2.0rc1.dev171 | 9 | 2023-06 | 9 | 0 | 0 |
+     | 1.2.0rc1.dev126 | 4 | 2023-06 | 4 | 0 | 0 |
+     | 1.4.2.post3 | 2 | 2026-06 | 2 | 0 | 0 |
+     | 1.3.13 | 1 | 2024-12 | 1 | 0 | 0 |
+
+     - Every NOMAD >= 1.2 entry has topology `original, subsystem,
+       conventional cell` (labels at the expected positions), the
+       conventional cell with atoms and Wyckoff sets: 171 archive.
+     - The 29 NOMAD 1.0.0 entries have NO topology at all (but the old
+       `results.properties.structures.structure_conventional`): under the
+       new rule they are failures. Every one of the 20 materials still has
+       other entries.
+     - MatID path: 0 entries. No entry has an original without a complete
+       conventional cell.
+     - "Missing locally, present in the API": the 171 entries that lacked
+       `structure_conventional` locally lack it in the API too (newer NOMAD
+       writes the topology instead); locally they looked unusable only
+       because si10k was downloaded without the topology. 0 entries differ
+       in `structure_conventional` between local and API.
+     - Symmetry disagreements (material vs conventional cell): 0.
+   - **Investigation 2 (MBTR):**
+     - Input: the representative entry's conventional cell
+       (`EntryMBTR.describe` → `representative_structure_json` → ase.Atoms),
+       not the original atoms or a primitive cell.
+     - Normalization: dscribe `"l2"`, applied to k2 and k3 separately
+       (computed over the structure's own species and mapped into the
+       118-element layout, `_l2_global_row`), so every row has |x|^2 = 2.
+       The kNN works on these rows unscaled: Euclidean distance, ranked by
+       dot product (equal norms), cosine = dot / 2.
+     - Original vs conventional cell, 3 representatives (live API): kNN
+       distance 0.0000, 0.0000, 0.0019 (cosine 1.0000); for scale, the
+       nearest-neighbour distances among the 20 materials are 1.25 .. 2.00
+       (median 1.79). L2-normalised periodic MBTR is invariant to the cell
+       choice; the 0.0019 is the symmetrisation of the conventional cell.
+     - Cache key: per material, a stored row is reused when the
+       representative `entry_id` and `structure_key(entry)` (sha256 of
+       symbols, cell, frac) match; the store itself is keyed by
+       `config_hash` (species, MBTR and filter config, DESCRIPTOR_VERSION,
+       dscribe version). Any change of the input structure (another cell
+       choice, atom order, a MatID instead of an archive cell) changes the
+       key and recomputes the row, even where the MBTR would be the same.
+   - **MBTR time on si1k** (1000 representatives' conventional cells from
+     `local_data/si10k_runs/si1k_clean`, one process, warm-up excluded,
+     2026-12-04): mean 0.37 s, median 0.25 s, p95 1.11 s, max 4.11 s (78
+     atoms, 5 elements); 371 s in total; 0 rejected. Time grows about as
+     n_atoms^0.68 (mean per atom 33 ms at 1–4 atoms, 16 ms at 33–64):
+
+     | atoms (conventional) | materials | mean s | max s |
+     |---|---|---|---|
+     | 1–4 | 204 | 0.12 | 0.38 |
+     | 5–8 | 153 | 0.20 | 0.55 |
+     | 9–16 | 336 | 0.30 | 1.02 |
+     | 17–32 | 152 | 0.53 | 1.59 |
+     | 33–64 | 132 | 0.74 | 2.73 |
+     | 65–128 | 17 | 1.74 | 4.11 |
+     | 129–162 | 6 | 1.17 | 1.50 |
+
+     Primitive cell (spglib, `no_idealize`) for comparison: mean 0.25 s,
+     247 s in total (−33 %); 421 of 1000 conventional cells are larger than
+     the primitive one (median ratio 1.0, max 162 → 64 atoms), and on those
+     the time halves (199 s → 93 s). The rows are the same: largest kNN
+     distance conventional vs primitive 0.0000. Switching would change
+     every `structure_key`, so all rows would be recomputed once (and
+     `DESCRIPTOR_VERSION` bumped). Decision later (decision 10).
+   - **NOMAD 1.0.0 entries** (the 29 without topology, live API): all VASP
+     (19 parsers/vasp, 10 parsers/vaspoutcar), one run each; every one has
+     `is_representative` set, on exactly one system, and it is
+     `run[0].system[-1]` in 29/29 (9 with one system, 20 with 3..38).
+   - **20-material comparison, with the fallback** (same 200 entries, live
+     archives, real MBTR) vs the committed code: 200 entries used, 171
+     archive + 29 MatID (all via `run[0].system[-1] (is_representative)`),
+     0 failures. Same representative, cell and record space group for
+     20/20. 17 representatives are archive cells, 3 MatID; where the source
+     swapped (committed code: MatID from the representative system; now
+     NOMAD's topology cell, and vice versa) the cells are identical.
+     (Without the fallback: 29 failures and 5 changed representatives.)
+   - **Fetching in `dev_phd/extend_dataset`** (nomad_fetch.py,
+     fetch_si_extended.py, fetch_largest_overlap.py, nomad_quality_db.py)
+     vs `nomad_api.NomadClient` / `pipeline.fetch_entries`:
+     - required: `nomad_fetch` asks `run.system.atoms` of ALL runs and
+       systems and picks the last locally (`pick_last_system_atoms`);
+       `nomad_quality_db` uses `run.system[-1]` and `calculation[-K:]`
+       slices and notes that a second key for the same list next to a
+       slice is ignored by the API (the same reason the flags of all systems
+       and the atoms of one cannot share a request). Here: `run[0]` (NOMAD's
+       results use run[0]) and `system[-1]` only. Taken over: the slice.
+     - references: not resolved there (atoms read from run.system); here
+       `atoms_ref` is kept as a string (see above).
+     - batching: there a failed batch is retried twice in place, then split
+       in halves down to single entries, a single bad entry skipped; here
+       the batch size is halved on timeouts (down to `min_batch`) and only
+       DecodeErrors split down to one entry (cached as skipped). Equivalent
+       for our failure modes; not changed.
+     - retries / 429: there 429 waits (Retry-After, else exponential up to
+       120 s, up to a maximum number of waits) do not count against the
+       retry budget; here 429 uses Retry-After or exponential up to 60 s
+       within 5 attempts, then RateLimitAPIError (download.py waits
+       5..30 min). Worth taking over for long production fetches (step 5).
+     - index pagination: there `page_after_value` ordered by entry_id with a
+       page-size ladder (5000 → 1000 → 200) on failure and a checkpoint file
+       for resuming; here a cursor with a fixed page size and no checkpoint.
+       The ladder and the checkpoint fit the `fetch_chunk` activity
+       (step 5).
+   - Tests: `tests/test_structure_source.py` (rule, labels by position,
+     reference following, symmetry disagreement, failures, fetch/compute
+     apart), `tests/test_local_source.py` (reference-aware prune, folder
+     without topology refused), `tests/test_oasis_source.py`; fakes are
+     API-shaped topology archives (`tests/nomad_fakes.py`).
 
 5. **Activities** (idempotent: skip existing output; heartbeats on long
    loops; heavy imports inside the functions).
@@ -218,7 +393,10 @@ action_artifacts_dir()/materials/
    number range, cell volume > 0, atoms match the formula); it never runs
    MatID, fetches or computes. Reprocessing must be cheap.
 
-9. **Configuration.** `nomad.yaml`: the parser options move to
+9. **Configuration.** The Oasis source must not read the action's own
+   entries as source entries: `oasis_source.EXCLUDED_PARSERS` only knows
+   the parser; the archive.json entries the action writes need excluding
+   too (by their `MaterialsEntry` definition). `nomad.yaml`: the parser options move to
    `nomad_materials.actions.materials:materials_action`; `cache_dir` default
    `action_artifacts_dir()/materials/stores` (reachable from every CPU
    worker). Workers: `nomad admin run action-cpu-worker` and the internal
@@ -231,8 +409,8 @@ action_artifacts_dir()/materials/
     - Config-hash mismatch on resume is refused.
     - Workflow with `temporalio.testing.WorkflowEnvironment`, mocked
       activities: batching, continue_as_new, polling, failures.
-    - Structure source: archive complete → archive values; any part missing
-      → all MatID; never mixed.
+    - Structure source: conventional cell complete → archive values;
+      otherwise the original → all MatID; neither → failure; never mixed.
     - End-to-end si1k in the local Oasis vs the parser, per structure source:
       `matid` entries must be identical to the parser's; for `archive`
       entries the space-group agreement with MatID is reported as a

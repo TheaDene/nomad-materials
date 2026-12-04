@@ -15,14 +15,16 @@ import requests
 
 pytest.importorskip("matid")
 pytest.importorskip("nomad")
+from ase.build import bulk  # noqa: E402
 from nomad.datamodel import EntryArchive  # noqa: E402
 from nomad_fakes import (  # noqa: E402
     MATERIALS,
+    ORIGINAL_REF,
     FakeCalc,
+    atoms_dict,
     material_of,
     no_cell_hit,
     nomad_cell_hit,
-    system_hit,
 )
 
 from nomad_materials.data_processing.materials_db import download as D  # noqa: E402
@@ -47,11 +49,11 @@ from nomad_materials.data_processing.materials_db.nomad_api import (  # noqa: E4
 )
 from nomad_materials.data_processing.materials_db.nomad_data import (  # noqa: E402
     ARCHIVE_REQUIRED,
-    SYSTEM_REQUIRED,
 )
 
-TEMPLATES = {"fetch_archives": ARCHIVE_REQUIRED, "fetch_systems": SYSTEM_REQUIRED,
+TEMPLATES = {"fetch_archives": ARCHIVE_REQUIRED,
              "fetch_representative_systems": REPR_SYSTEM_REQUIRED}
+
 
 
 def _merge(a, b):
@@ -64,18 +66,18 @@ def _merge(a, b):
 def full_archive(eid):
     """Everything the pipeline reads plus things it must not download."""
     mid = material_of(eid)
-    cell = (nomad_cell_hit if mid == "Q" else no_cell_hit)(eid, mid)["archive"]
-    system = system_hit(eid, mid)["archive"]
-    a = _merge(cell, {"results": system["results"]})
+    a = (nomad_cell_hit if mid == "Q" else no_cell_hit)(eid, mid)["archive"]
     a["metadata"].update(upload_id=f"U-{mid}", authors=[{"name": "someone"}])
-    a["results"]["material"].update(
-        chemical_formula_hill="Si", symmetry={"space_group_number": 227},
-        topology=[{"label": "huge"}])
-    a["results"]["properties"]["electronic"] = {"dos": [0.0] * 1000}
-    run0 = system["run"][0]
+    a["results"]["material"].update(chemical_formula_hill="Si",
+                                    symmetry={"space_group_number": 227},
+                                    huge_quantity=[0.0] * 1000)
+    a["results"]["material"]["topology"].insert(
+        -1 if mid == "Q" else 1, {"label": "subsystem", "atoms_ref": ORIGINAL_REF})
+    a["results"]["properties"] = {"electronic": {"dos": [0.0] * 1000}}
+    run0 = a["run"][0]
     run0["system"][0]["atoms"]["velocities"] = [[0.0] * 3] * 2
     run0["calculation"] = [{"energy": {"total": {"value": -1.0}}}]
-    a["run"] = [run0, {"system": [{"atoms": {"labels": ["X"]}}]}]   # run[1]
+    a["run"].append({"system": [{"atoms": {"labels": ["X"]}}]})       # run[1]
     a["workflow2"] = {"name": "SinglePoint"}
     return a
 
@@ -103,9 +105,6 @@ class FakeAPI:
             h["archive"]["m_ref_archives"] = {}           # as the API adds it
         return hits
 
-    def fetch_systems(self, ids, **_):
-        return self.fetch_archives(ids, required=SYSTEM_REQUIRED)
-
     def fetch_representative_systems(self, ids, **_):
         return self.fetch_archives(ids, required=REPR_SYSTEM_REQUIRED)
 
@@ -121,18 +120,34 @@ def _download(tmp_path, mids=("Q", "R"), max_per_material=5, client=None, **kw):
 # --------------------------------------------------------------------------- #
 def test_prune_keeps_the_archive_paths_and_only_what_is_asked():
     a = full_archive("q1")
-    got = prune(a, SYSTEM_REQUIRED)
+    got = prune(a, ARCHIVE_REQUIRED)
     assert set(got) == {"metadata", "results", "run"}
     assert set(got["metadata"]) == {"entry_id", "upload_id"}         # no authors
-    assert "topology" not in got["results"]["material"]
-    assert "properties" not in got["results"]
-    assert len(got["run"]) == 1 and set(got["run"][0]) == {"system"}  # run[0] only
-    atoms = got["run"][0]["system"][0]["atoms"]
-    assert "velocities" not in atoms and atoms["labels"] == ["Si", "Si"]
-    assert got["results"]["material"]["symmetry"] == {"space_group_number": 227}  # *
-    # what is not there is left out (R has no conventional cell)
-    assert prune(full_archive("r1"), ARCHIVE_REQUIRED)["results"]["properties"] == {
-        "structures": {}}
+    mat = got["results"]["material"]
+    assert "huge_quantity" not in mat and "properties" not in got["results"]
+    assert mat["symmetry"] == {"space_group_number": 227}            # *
+    assert [t["label"] for t in mat["topology"]] == [
+        "original", "subsystem", "conventional cell"]
+    # atoms_ref is read as the reference string; run[0].system[-1] (one
+    # system: flag and atoms) comes with the same request
+    assert mat["topology"][0] == {"label": "original", "atoms_ref": ORIGINAL_REF}
+    (run0,) = got["run"]
+    assert run0 == {"system": [{"is_representative": True, "atoms": atoms_dict(
+        bulk("Si", "diamond", a=5.47))}]}                  # no velocities
+    # the representative systems of run[0] (material_id check)
+    repr_run = prune(a, REPR_SYSTEM_REQUIRED)["run"]
+    assert len(repr_run) == 1 and repr_run[0]["system"][0]["is_representative"]
+
+
+def test_resolved_reference_is_placed_like_the_api_does():
+    """A reference to a later list item pads the list with None."""
+    a = {"results": {"material": {"topology": [
+        {"label": "original", "atoms_ref": "/run/0/system/2/atoms"}]}},
+         "run": [{"system": [{"atoms": {"labels": ["A"]}}, {"atoms": {"labels": ["B"]}},
+                             {"atoms": {"labels": ["C"], "velocities": [1]}}]}]}
+    got = prune(a, {"results": {"material": {"topology": {
+        "label": "*", "atoms_ref": {"labels": "*"}}}}})
+    assert got["run"] == [{"system": [None, None, {"atoms": {"labels": ["C"]}}]}]
 
 
 def test_download_writes_the_complete_index_and_a_sample(tmp_path):
@@ -227,6 +242,19 @@ def test_local_source_answers_like_the_api(tmp_path):
             h["archive"].pop("m_ref_archives")
         assert getattr(local, method)(ids) == want, method
     assert local.fetch_archives(["nope"]) == []
+
+
+def test_folder_without_topology_is_refused(tmp_path):
+    """Folders downloaded before the topology was read cannot give either
+    structure: download again into a new folder."""
+    _download(tmp_path, mids=["Q"])
+    LocalArchiveSource(tmp_path / "data")                  # current download
+    manifest = tmp_path / "data" / "manifest.json"
+    old = json.loads(manifest.read_text())
+    del old["required"]["results"]["material"]["topology"]
+    manifest.write_text(json.dumps(old))
+    with pytest.raises(LocalDataError, match="without results.material.topology"):
+        LocalArchiveSource(tmp_path / "data")
 
 
 def test_local_source_refuses_other_filters_and_lists_missing_materials(tmp_path):

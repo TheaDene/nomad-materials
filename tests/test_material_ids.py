@@ -8,6 +8,7 @@ import scipy.sparse as sp
 pytest.importorskip("matid")
 pytest.importorskip("nomad")
 from ase.build import bulk  # noqa: E402
+from nomad_fakes import si_diamond_results  # noqa: E402
 
 from nomad_materials.data_processing.materials_db import pipeline  # noqa: E402
 from nomad_materials.data_processing.materials_db.material_ids import (  # noqa: E402
@@ -45,14 +46,8 @@ def test_representative_system_is_used():
 # --------------------------------------------------------------------------- #
 def conventional_hit(eid, archive_mid, a=5.43):
     at = bulk("Si", "diamond", a=a, cubic=True)
-    results = {"properties": {"structures": {"structure_conventional": {
-        "lattice_vectors": (np.asarray(at.cell) * 1e-10).tolist(),
-        "cartesian_site_positions": (at.positions * 1e-10).tolist(),
-        "species_at_sites": at.get_chemical_symbols()}}}}
-    if archive_mid is not None:
-        results["material"] = {"material_id": archive_mid, "elements": ["Si"]}
     return {"entry_id": eid, "archive": {"metadata": {"entry_id": eid},
-                                         "results": results}}
+                                         "results": si_diamond_results(at, archive_mid)}}
 
 
 class FakeClient:

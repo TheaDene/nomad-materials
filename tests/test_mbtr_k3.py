@@ -70,6 +70,18 @@ def test_config_hash_covers_descriptor_and_dscribe_version(monkeypatch):
     assert M.config_hash(["Si"]) != h
 
 
+def test_config_hash_ignores_the_package_version(monkeypatch):
+    """Only the hand-bumped DESCRIPTOR_VERSION (and dscribe) invalidate the
+    feature store, not a new nomad-materials release."""
+    import importlib.metadata as md
+
+    h = M.config_hash(["Si"])
+    real = md.version
+    monkeypatch.setattr(md, "version", lambda name: "999.0" if name.replace(
+        "_", "-") == "nomad-materials" else real(name))
+    assert M.config_hash(["Si"]) == h
+
+
 def test_perimeter_check_matches_the_mbtr():
     cut = k3_perimeter_cutoff()
     assert cut == pytest.approx(18.4207, abs=1e-4)

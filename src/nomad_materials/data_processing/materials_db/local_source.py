@@ -19,10 +19,15 @@ Format version 1 (archives/<material_id>.jsonl, one file per material) is
 converted by download.py on its next run.
 
 Archives hold only the quantities the pipeline reads (DOWNLOAD_REQUIRED, the
-union of the three request templates), nested under their full archive paths
+union of the request templates), nested under their full archive paths
 exactly as the API returns them for a ``required`` query. ``prune`` cuts a
-stored archive down to one template, so every fetch_* method returns what the
-API would return for the same request.
+stored archive down to one template the same way (a reference with a
+sub-template is resolved as the API does: target placed at its path), so
+every fetch_* method returns what the API would return for the same request.
+
+Folders downloaded without results.material.topology (before the topology
+was read) cannot serve the pipeline: LocalArchiveSource refuses them;
+download again into a new folder.
 
 The index is complete, the archives are a sample: n_entries per material
 stays the number of entries in NOMAD, and the pipeline's sample (the N
@@ -44,7 +49,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from .material_ids import REPR_SYSTEM_REQUIRED
-from .nomad_data import ARCHIVE_REQUIRED, SYSTEM_REQUIRED
+from .nomad_data import ARCHIVE_REQUIRED
 
 MATERIAL_ID_KEY = "results.material.material_id"
 MANIFEST, INDEX, ARCHIVES = "manifest.json", "index.jsonl", "archives"
@@ -67,9 +72,6 @@ class MaterialsDataSource(Protocol):
     def fetch_archives(self, entry_ids: list[str]) -> list[dict]:
         """ARCHIVE_REQUIRED hits."""
 
-    def fetch_systems(self, entry_ids: list[str]) -> list[dict]:
-        """SYSTEM_REQUIRED hits."""
-
     def fetch_representative_systems(self, entry_ids: list[str]) -> list[dict]:
         """REPR_SYSTEM_REQUIRED hits."""
 
@@ -83,6 +85,18 @@ def _split(key: str) -> tuple[str, int | None]:
         name, index = key[:-1].split("[", 1)
         return name, int(index)
     return key, None
+
+
+def all_items(template: dict) -> dict:
+    """``template`` with every 'name[i]' key widened to 'name' (all items),
+    so that templates asking for different items of one list can be merged
+    and stored data serves each of them."""
+    out: dict = {}
+    for k, spec in template.items():
+        name, _ = _split(k)
+        v = all_items(spec) if isinstance(spec, dict) else spec
+        out[name] = merge_required(out[name], v) if name in out else v
+    return out
 
 
 def merge_required(*templates: dict) -> dict:
@@ -99,11 +113,61 @@ def merge_required(*templates: dict) -> dict:
     return out
 
 
+def _is_reference(value) -> bool:
+    return isinstance(value, str) and value.startswith(("/", "#/"))
+
+
+def _place(out: dict, ref: str, value):
+    """Put ``value`` at the in-archive path ``ref`` of ``out``, creating
+    dicts and None-padded lists on the way (as the API places a resolved
+    reference)."""
+    parts = ref.lstrip("#").strip("/").split("/")
+    node = out
+    for part, nxt in zip(parts[:-1], parts[1:]):
+        child_type = list if nxt.isdigit() else dict
+        if isinstance(node, list):
+            i = int(part)
+            node.extend([None] * (i + 1 - len(node)))
+            if node[i] is None:
+                node[i] = child_type()
+            node = node[i]
+        else:
+            node = node.setdefault(part, child_type())
+    last = parts[-1]
+    if isinstance(node, list):
+        i = int(last)
+        node.extend([None] * (i + 1 - len(node)))
+        node[i] = value
+    elif isinstance(node.get(last), dict) and isinstance(value, dict):
+        node[last].update(value)
+    else:
+        node[last] = value
+
+
 def prune(archive: dict, required: dict) -> dict:
     """The part of ``archive`` that ``required`` selects, as the API returns
     it: same nesting, '*' = everything below, 'name[i]' = a one-element list
     with item i, a sub-template applied to every item of a list. Missing
-    sections are left out."""
+    sections are left out. A reference (e.g. the topology's atoms_ref) with a
+    sub-template is kept as the reference string, and its target is placed
+    at the referenced path, cut to the sub-template (as the API resolves
+    in-archive references)."""
+    refs: list = []
+    out = _prune(archive, required, refs)
+    for ref, spec in refs:
+        target = archive
+        for part in ref.lstrip("#").strip("/").split("/"):
+            try:
+                target = target[int(part)] if isinstance(target, list) else target[part]
+            except (KeyError, IndexError, ValueError, TypeError):
+                target = None
+                break
+        if isinstance(target, dict):
+            _place(out, ref, _prune(target, spec, []))
+    return out
+
+
+def _prune(archive: dict, required: dict, refs: list) -> dict:
     out = {}
     for key, spec in required.items():
         name, index = _split(key)
@@ -111,27 +175,31 @@ def prune(archive: dict, required: dict) -> dict:
             continue
         value = archive[name]
         if index is not None:
-            # the index refers to the STORED list. Stored data was downloaded
-            # with DOWNLOAD_REQUIRED ('run[0]'), so its run list holds only
-            # NOMAD's run[0]: [0] is the only index that means the same here
+            # the index refers to the STORED list (all items with
+            # DOWNLOAD_REQUIRED)
             if not isinstance(value, list) or not -len(value) <= index < len(value):
                 continue
             value = [value[index]]
         if spec == "*":
             out[name] = copy.deepcopy(value)
+        elif _is_reference(value) and isinstance(spec, dict):
+            out[name] = value
+            refs.append((value, spec))
         elif isinstance(value, list):
-            out[name] = [prune(v, spec) if isinstance(v, dict) else copy.deepcopy(v)
-                         for v in value]
+            out[name] = [_prune(v, spec, refs) if isinstance(v, dict)
+                         else copy.deepcopy(v) for v in value]
         elif isinstance(value, dict):
-            out[name] = prune(value, spec)
+            out[name] = _prune(value, spec, refs)
         else:
             out[name] = copy.deepcopy(value)
     return out
 
 
 # Everything the pipeline reads, in one template: what download.py fetches.
-DOWNLOAD_REQUIRED = merge_required(ARCHIVE_REQUIRED, SYSTEM_REQUIRED,
-                                   REPR_SYSTEM_REQUIRED)
+# ARCHIVE_REQUIRED reads results.material (topology, symmetry) and
+# run[0].system[-1]; REPR_SYSTEM_REQUIRED all systems of run[0] (material_id
+# check): stored as all systems of all runs, so both are served exactly.
+DOWNLOAD_REQUIRED = all_items(merge_required(ARCHIVE_REQUIRED, REPR_SYSTEM_REQUIRED))
 
 
 # --------------------------------------------------------------------------- #
@@ -179,6 +247,13 @@ class LocalArchiveSource:
                 f"{self.root} has the old layout (one file per material); run "
                 "download.py on it once to convert it (nothing is downloaded again)")
         self.material_ids = set(self.manifest.get("material_ids") or [])
+        material_spec = (((self.manifest.get("required") or {}).get("results")
+                          or {}).get("material") or {})
+        if material_spec != "*" and "topology" not in material_spec:
+            raise LocalDataError(
+                f"{self.root} was downloaded without results.material.topology, "
+                "which the pipeline reads both structures from; download again "
+                "into a new folder")
         self._index: dict[str, list[str]] = {}          # material_id -> entry_ids
         self._material_of: dict[str, str] = {}
         for row in read_jsonl(self.root / INDEX):
@@ -242,9 +317,6 @@ class LocalArchiveSource:
 
     def fetch_archives(self, entry_ids, *, required: dict | None = None, **_):
         return self._fetch(entry_ids, required or ARCHIVE_REQUIRED)
-
-    def fetch_systems(self, entry_ids, **_):
-        return self._fetch(entry_ids, SYSTEM_REQUIRED)
 
     def fetch_representative_systems(self, entry_ids, **_):
         return self._fetch(entry_ids, REPR_SYSTEM_REQUIRED)

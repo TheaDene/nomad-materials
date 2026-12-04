@@ -1,31 +1,43 @@
 """
 Step 1 of the materials pipeline (layout.py): process_materials, per
-material and independent of all other materials.
+material and independent of all other materials. It is two halves, so that
+fetching (I/O, serial in production) and computing (CPU, parallel) can run
+as separate activities:
 
-For a list of material_ids:
+fetch_materials (no structure computation)
   1. index    search index -> entry ids of these materials; at most N per
               material (the N smallest entry ids: a reproducible sample).
               Materials whose stored record was computed from the same
               sample and settings are skipped from here on
-  2. fetch    archives of those entries: conventional cell per entry (NOMAD's,
-              else MatID from the representative run.system), symmetry,
-              formula (nomad_data.ARCHIVE_REQUIRED)
-  3. select   representative per material (representative.py: DBSCAN on the
+  2. fetch    ONE archive read per entry (nomad_data.ARCHIVE_REQUIRED):
+              results.material.topology ("original" and "conventional cell"
+              with its symmetry and Wyckoff sets), results.material.symmetry,
+              formula
+
+compute_materials (no network)
+  3. structure per entry: from the topology's conventional cell when it
+              has atoms and Wyckoff sets; otherwise all three from MatID on
+              the topology's original structure; neither -> a failure
+              (nomad_data.resolve_structure)
+  4. select   representative per material (representative.py: DBSCAN on the
               conventional-cell parameters, as analyze_material_similarity.py)
               and its symmetry analysis -> material record (records.py)
-  4. mbtr     of every representative, one structure at a time, into the
+  5. mbtr     of every representative, one structure at a time, into the
               feature store (store.py); rows are checked for |x|^2
+
+A failing entry or material does not fail the run: it is listed in the
+report's ``failures``.
 
 Steps 2 and 3 of the pipeline (kNN, entries) are neighbours.py and
 entries.py. ``run_pipeline`` runs steps 1 and 2 and returns one row per
 material (rows.py), for scripts and tests.
 
-With a persistent ``work`` directory, fetched archives are kept, so
-reprocessing only fetches new entries. Records and MBTRs live under the root
-(layout.MaterialsRoot); pointing every run at the same root makes them
-shared. The feature store is keyed by the descriptor config hash, which
-includes the species list ('all' by default; 'observed' is not allowed,
-since it would differ between runs).
+With a persistent ``work`` directory, fetched archives and MatID structures
+are kept, so reprocessing only fetches new entries. Records and MBTRs live
+under the root (layout.MaterialsRoot); pointing every run at the same root
+makes them shared. The feature store is keyed by the descriptor config hash,
+which includes the species list ('all' by default; 'observed' is not
+allowed, since it would differ between runs).
 """
 from __future__ import annotations
 
@@ -41,8 +53,8 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .layout import KNN_K
-from .nomad_data import (archive_material_id, parse_hit, parse_system_hit,
-                         representative_structure_json, unusable_reason)
+from .nomad_data import (FETCH_VERSION, parse_hit, representative_structure_json,
+                         resolve_structure)
 from .representative import select_representative
 from .store import REJECTED, ROW, FeatureStore
 from .timing import PipelineTimer
@@ -86,19 +98,19 @@ def sample_index(pairs: Iterable[tuple[str, str]], max_per_material: int = 0):
 # --------------------------------------------------------------------------- #
 # 2. fetch
 # --------------------------------------------------------------------------- #
-# unusable_reason's prefixes: the entry has no usable NOMAD conventional cell
-NOMAD_CELL_UNUSABLE = ("no structure_conventional", "structure_conventional incomplete")
-NO_NOMAD_CELL = "no NOMAD conventional cell; "       # prefix of MatID failures
-OLD_MATID_FAILURE = "no conventional cell, MatID fallback:"   # caches before v2
-SYSTEM_NOT_FETCHED = NO_NOMAD_CELL + "run.system not fetched"
 NOT_RETURNED = "not returned by NOMAD"
-NO_MATERIAL_ID = "no material_id in results"   # skip reason before grouping by query
+DECODE_ERROR = "NOMAD archive query DecodeError"
 ARCHIVE_ID_UNKNOWN = "?"
+
+# files in the work directory: fetched entries (fetch_entries) and MatID
+# structures (resolve_entries). Caches written before FETCH_VERSION 2 used
+# entries.jsonl with another format; they are not read.
+FETCHED = "fetched.jsonl"
+STRUCTURES = "matid_structures.jsonl"
 
 
 def cell_source(r: dict) -> str | None:
-    """'nomad' / 'matid' for a usable record (records cached before the
-    source was stored are NOMAD cells unless marked 'matid'), None if skipped."""
+    """'nomad' (archive) / 'matid' for a resolved entry, None for none."""
     if r is None or r.get("skipped"):
         return None
     return r.get("conventional_source") or "nomad"
@@ -107,81 +119,44 @@ def cell_source(r: dict) -> str | None:
 def failure_category(reason) -> str:
     """Short, countable form of a skip reason (exception text cut off)."""
     reason = reason if isinstance(reason, str) else "unusable"
-    if reason.startswith(NO_NOMAD_CELL):
-        return NO_NOMAD_CELL + reason[len(NO_NOMAD_CELL):].split(":")[0]
-    return reason.split(":")[0] if reason.startswith("NOMAD") else reason
+    if reason.startswith("MatID failed:"):
+        return ":".join(reason.split(":")[:2])
+    return reason
 
 
-def _needs_matid(r: dict, method: str) -> bool:
-    """No usable NOMAD cell and no MatID result computed with ``method``
-    (cells and failures of other methods are recomputed)."""
-    if r is None:
-        return False
-    sk = r.get("skipped")
-    if sk:
-        sk = str(sk)
-        if sk.startswith(NOMAD_CELL_UNUSABLE):
-            return True
-        if sk.startswith((NO_NOMAD_CELL, OLD_MATID_FAILURE)):
-            return r.get("matid_method") != method
-        return False
-    return r.get("conventional_source") == "matid" and r.get("matid_method") != method
+def _throttle(min_interval_s: float, sleep, clock):
+    """before() waits until ``min_interval_s`` has passed since the last call."""
+    last = [None]
 
-
-def _matid_cells(fetch_system: Callable, eids: list[str], method: str, log) -> dict:
-    """{entry_id: record with the MatID conventional cell, or a skip record
-    with the reason} for entries without a usable NOMAD cell, computed from
-    NOMAD's representative system (nomad_data.parse_system_hit). Entries whose
-    request fails or that NOMAD does not return are left out (they keep their
-    record and are tried again next time)."""
-    from .nomad_api import TransientAPIError
-
-    try:
-        hits = fetch_system(eids)
-    except TransientAPIError as exc:
-        if len(eids) == 1:
-            log(f"MatID cell: could not fetch run.system of {eids[0]} ({exc})")
-            return {}
-        out = {}
-        for eid in eids:                 # isolate the entry NOMAD cannot return
-            out.update(_matid_cells(fetch_system, [eid], method, log))
-        return out
-    out = {}
-    for hit in hits:
-        rec, reason = parse_system_hit(hit)
-        eid = (rec or {}).get("entry_id") or hit.get("entry_id") or \
-            ((hit.get("archive") or {}).get("metadata") or {}).get("entry_id")
-        if eid in eids:
-            out[eid] = (dict(rec, conventional_source="matid", matid_method=method)
-                        if rec else
-                        {"entry_id": eid, "skipped": NO_NOMAD_CELL + reason,
-                         "matid_method": method, "material_id": archive_material_id(hit)})
-    return out
+    def before():
+        if min_interval_s and last[0] is not None:
+            wait = last[0] + min_interval_s - clock()
+            if wait > 0:
+                sleep(wait)
+        last[0] = clock()
+    return before
 
 
 def fetch_entries(fetch: Callable, ids: list[str], cache: Path, *, batch: int = 50,
-                  min_batch: int = 5, log=print, fetch_system: Callable = None,
-                  stats: dict = None) -> tuple[dict, dict]:
-    """Records for ``ids`` (nomad_data.parse_hit), appended to ``cache`` batch
-    by batch. Entries already in the cache are not fetched again; entries
-    NOMAD did not return are not cached (asked again next time). When NOMAD
-    times out (TransientAPIError), the batch size is halved, down to
+                  min_batch: int = 5, log=print, stats: dict = None,
+                  min_interval_s: float = 0.0, sleep=time.sleep,
+                  clock=time.monotonic) -> tuple[dict, dict]:
+    """Fetched entries (nomad_data.parse_hit: one ARCHIVE_REQUIRED read per
+    entry, no computation) for ``ids``, appended to ``cache`` batch by batch.
+    Entries already in the cache (same FETCH_VERSION) are not fetched again;
+    entries NOMAD did not return are not cached (asked again next time). When
+    NOMAD times out (TransientAPIError), the batch size is halved, down to
     ``min_batch``. Archive-query DecodeErrors are retried with progressively
-    smaller batches, down to one entry.
+    smaller batches, down to one entry. ``min_interval_s``: at least this
+    long between two requests (throttle).
 
-    Conventional cell per entry (with ``fetch_system``), AFTER all archives
-    are in: NOMAD's structure_conventional if the entry has a usable one
-    (conventional_source 'nomad'), otherwise one computed with MatID from the
-    entry's representative run.system (_matid_cells, conventional_source
-    'matid', with ``matid_method`` = material_ids.cell_method()). Cached
-    MatID cells and failures are reused only if computed with the current
-    method. Every sampled entry is used unless both fail.
-
-    ``stats`` (optional dict) receives cells {nomad, matid, failed},
-    n_matid_computed (this run), failures {category: [entry_id, ...]} and
-    archive_material_ids. Returns (records by entry_id, {failure category:
-    count} for the entries that are not used)."""
+    ``stats`` (optional dict) receives not_fetched {entry_id: reason} and
+    archive_material_ids. Returns (fetched entries by entry_id, {reason:
+    count} for the entries that could not be fetched)."""
     from .nomad_api import ArchiveQueryDecodeError, TransientAPIError
+
+    def stamp(r):
+        return dict(r, fetch_version=FETCH_VERSION)
 
     done: dict[str, dict] = {}
     if cache.exists():
@@ -189,28 +164,25 @@ def fetch_entries(fetch: Callable, ids: list[str], cache: Path, *, batch: int = 
             for line in fh:
                 if line.strip():
                     r = json.loads(line)
-                    if r.get("skipped") in (True, NO_MATERIAL_ID):
-                        # older cache without a reason, or skipped only for
-                        # a missing archive material_id (no longer a reason):
-                        done.pop(r["entry_id"], None)   # fetch again once
-                        continue
-                    done[r["entry_id"]] = r         # later lines win
+                    if r.get("fetch_version") == FETCH_VERSION:
+                        done[r["entry_id"]] = r         # later lines win
     todo = [e for e in ids if e not in done]
     not_returned = set()
+    before_request = _throttle(min_interval_s, sleep, clock)
     pos, size = 0, batch
     while pos < len(todo):
         chunk = todo[pos:pos + size]
+        before_request()
         try:
             hits = fetch(chunk)
         except TransientAPIError as exc:
             if isinstance(exc, ArchiveQueryDecodeError) and len(chunk) == 1:
                 eid = chunk[0]
-                reason = "NOMAD archive query DecodeError"
-                done[eid] = {"entry_id": eid, "skipped": reason}
+                done[eid] = stamp({"entry_id": eid, "skipped": DECODE_ERROR})
                 with open(cache, "a") as fh:
                     fh.write(json.dumps(done[eid]) + "\n")
                 pos += 1
-                log(f"skipping entry {eid}: {reason}")
+                log(f"skipping entry {eid}: {DECODE_ERROR}")
                 continue
             min_size = exc.minimum_batch_size or min_batch
             if size <= min_size:
@@ -223,76 +195,104 @@ def fetch_entries(fetch: Callable, ids: list[str], cache: Path, *, batch: int = 
         got = {}
         for hit in hits:
             rec = parse_hit(hit)
-            eid = (rec or {}).get("entry_id") or hit.get("entry_id") or \
-                ((hit.get("archive") or {}).get("metadata") or {}).get("entry_id")
-            if eid:
-                got[eid] = rec or {"entry_id": eid, "skipped": unusable_reason(hit),
-                                   "material_id": archive_material_id(hit)}
+            if rec and rec.get("entry_id"):
+                got[rec["entry_id"]] = rec
         lines = []
         for eid in chunk:
             if eid not in got:
                 not_returned.add(eid)
                 continue
-            done[eid] = got[eid]
-            lines.append(json.dumps(got[eid]))
+            done[eid] = stamp(got[eid])
+            lines.append(json.dumps(done[eid]))
         if lines:
             with open(cache, "a") as fh:
                 fh.write("\n".join(lines) + "\n")
         log(f"fetched {pos}/{len(todo)} archives")
 
-    # MatID cell for every entry without a usable NOMAD cell
-    n_matid = 0
-    if fetch_system:
-        from .material_ids import cell_method
-        method = cell_method()
-        need = [e for e in ids if e not in not_returned and _needs_matid(done.get(e),
-                                                                         method)]
-        for i in range(0, len(need), batch):
-            fixed = _matid_cells(fetch_system, need[i:i + batch], method, log)
-            lines = []
-            for e, r in fixed.items():
-                done[e] = r
-                lines.append(json.dumps(r))
-                n_matid += not r.get("skipped")
-            if lines:
-                with open(cache, "a") as fh:
-                    fh.write("\n".join(lines) + "\n")
-        if need:
-            log(f"MatID conventional cells: {n_matid} computed for {len(need)} entries "
-                "without a NOMAD cell (or with a cell from an older MatID method)")
-
     want = set(ids)
     records = {e: r for e, r in done.items() if e in want and not r.get("skipped")}
+    not_fetched = {e: (NOT_RETURNED if e in not_returned
+                       else done.get(e, {}).get("skipped") or NOT_RETURNED)
+                   for e in sorted(want) if e not in records}
     missing: dict[str, int] = defaultdict(int)
-    failures: dict[str, list] = defaultdict(list)
-    for e in sorted(want):
-        if e in records:
+    for reason in not_fetched.values():
+        missing[failure_category(reason)] += 1
+    if stats is not None:
+        stats["not_fetched"] = not_fetched
+        # archive material_id per fetched entry (None: not in the archive)
+        stats["archive_material_ids"] = {e: records[e].get("material_id")
+                                         for e in ids if e in records}
+    return records, dict(missing)
+
+
+def read_fetched(cache: Path, ids) -> dict:
+    """The fetched entries of ``ids`` in a fetch_entries cache."""
+    want, out = set(ids), {}
+    if cache.exists():
+        with open(cache) as fh:
+            for line in fh:
+                if line.strip():
+                    r = json.loads(line)
+                    if (r.get("fetch_version") == FETCH_VERSION
+                            and r.get("entry_id") in want and not r.get("skipped")):
+                        out[r["entry_id"]] = r
+    return out
+
+
+def resolve_entries(fetched: dict, ids: list[str], cache: Path | None = None, *,
+                    log=print, stats: dict = None) -> tuple[dict, dict]:
+    """Structure per fetched entry (nomad_data.resolve_structure): from the
+    topology's conventional cell when it has atoms and Wyckoff sets, else all
+    from MatID on the topology's original structure. MatID results (also
+    failures) are cached in ``cache`` with material_ids.cell_method() and
+    reused only with the same method.
+
+    ``stats`` receives cells {nomad, matid, failed} and n_matid_computed.
+    Returns (entries by entry_id, {entry_id: reason} for fetched entries
+    without a structure)."""
+    from .material_ids import cell_method
+
+    method = cell_method()
+    cached: dict[str, tuple] = {}
+    if cache is not None and cache.exists():
+        with open(cache) as fh:
+            for line in fh:
+                if line.strip():
+                    r = json.loads(line)
+                    if r.get("matid_method") == method:
+                        cached[r["entry_id"]] = (r.get("entry"), r.get("reason") or "")
+    entries, failed, lines, n_matid = {}, {}, [], 0
+    for e in ids:
+        f = fetched.get(e)
+        if f is None:
             continue
-        if e in not_returned:
-            cat = NOT_RETURNED
+        if f.get("archive_structure") or not f.get("original_atoms"):
+            entry, reason = resolve_structure(f, method)       # no MatID
+        elif e in cached:
+            entry, reason = cached[e]
         else:
-            reason = done.get(e, {}).get("skipped")
-            if fetch_system and str(reason).startswith(NOMAD_CELL_UNUSABLE):
-                cat = SYSTEM_NOT_FETCHED      # MatID could not be tried (request)
-            else:
-                cat = failure_category(reason)
-        missing[cat] += 1
-        failures[cat].append(e)
+            entry, reason = resolve_structure(f, method)
+            n_matid += 1
+            lines.append(json.dumps({"entry_id": e, "matid_method": method,
+                                     "entry": entry, "reason": reason}))
+        if entry is None:
+            failed[e] = reason
+        else:
+            entries[e] = entry
+    if lines and cache is not None:
+        with open(cache, "a") as fh:
+            fh.write("\n".join(lines) + "\n")
+    if n_matid:
+        log(f"MatID structures: {n_matid} computed for entries whose topology has "
+            "no conventional cell with atoms and Wyckoff sets")
     if stats is not None:
         n_by = defaultdict(int)
-        for r in records.values():
+        for r in entries.values():
             n_by[cell_source(r)] += 1
         stats["cells"] = {"nomad": n_by["nomad"], "matid": n_by["matid"],
-                          "failed": len(want) - len(records)}
+                          "failed": len(failed)}
         stats["n_matid_computed"] = n_matid
-        stats["failures"] = dict(failures)
-        # archive material_id per sampled entry (None: not in the archive;
-        # ARCHIVE_ID_UNKNOWN: skipped record from a cache written before the
-        # archive id was kept)
-        stats["archive_material_ids"] = {
-            e: done[e].get("material_id", ARCHIVE_ID_UNKNOWN)
-            for e in ids if e in done and e not in not_returned}
-    return records, dict(missing)
+    return entries, failed
 
 
 # --------------------------------------------------------------------------- #
@@ -537,51 +537,41 @@ def _check_material_ids(sample: dict, archive_ids: dict, cache: Path, client, ti
 
 
 # --------------------------------------------------------------------------- #
-def process_materials(client, material_ids: Iterable[str], root, settings=None, *,
-                      work: Path | None = None, make_calc: Callable = EntryMBTR,
-                      source: str = "", log=print, warn=None,
-                      timer: PipelineTimer = None) -> dict:
-    """Step 1 of 3 (see layout.py): per material, independent of all other
-    materials, so any subset can run in parallel with any other.
-
-    For each material_id: its entries (index), a sample of at most
-    ``max_per_material`` of them (fetch), the representative, its symmetry
-    -> a record in ``root``'s records store; the representative's MBTR -> a
-    row in the feature store. A material whose stored record was computed
-    from the same sampled entries and settings (records.fingerprint) is not
-    fetched again (only its n_entries is updated if NOMAD has more entries
-    now); its MBTR is computed only if the feature store has none.
-
-    client    a MaterialsDataSource (local folder, API, NOMAD storage)
-    root      layout.MaterialsRoot or a directory
-    work      directory for the fetched-archive cache (entries.jsonl);
-              default: a temporary one
-    Returns the report (counts, problems, ``descriptor_hash``)."""
-    import tempfile
-
-    from .jsonstore import new_generation, new_tag
+def _prepare(root, settings, warn, timer):
     from .layout import MaterialsRoot, MaterialsSettings
-    from .records import fingerprint, make_record, representative_from_record
 
     settings = settings or MaterialsSettings()
     root = root if isinstance(root, MaterialsRoot) else MaterialsRoot(root)
-    warn = warn or log
-    timer = timer or PipelineTimer()
     if settings.species == "observed":
         raise ValueError("species 'observed' depends on the materials of a run: "
                          "use 'all' or a species file")
-    if work is None:
-        with tempfile.TemporaryDirectory(prefix="nomad-materials-") as tmp:
-            return process_materials(client, material_ids, root, settings,
-                                     work=Path(tmp), make_calc=make_calc,
-                                     source=source, log=log, warn=warn, timer=timer)
-    t0 = time.perf_counter()
+    return root, settings, timer or PipelineTimer()
+
+
+def fetch_materials(client, material_ids: Iterable[str], root, settings=None, *,
+                    work: Path, log=print, warn=None, timer: PipelineTimer = None,
+                    min_interval_s: float = 0.0) -> dict:
+    """First half of step 1 (layout.py): I/O only, no structure computation.
+    In production it runs one chunk at a time (shared disk).
+
+    For each material_id: its entries (index), a sample of at most
+    ``max_per_material`` of them; materials whose stored record was computed
+    from the same sample and settings (records.fingerprint) are not fetched;
+    the others' entries are fetched (one archive read per entry) into
+    ``work``/FETCHED. Then the material_id check (material_ids.py).
+
+    Returns the fetch result for compute_materials: plain JSON (material
+    ids, sample, totals, fingerprints, unchanged, todo, not_fetched, the
+    request timings), so it can be stored between the two."""
+    from .records import fingerprint
+
+    root, settings, timer = _prepare(root, settings, warn, timer)
+    warn = warn or log
     with timer.stage("prepare"):
         work = Path(work)
         work.mkdir(parents=True, exist_ok=True)
         ids = sorted(set(material_ids))
         scan = {**(settings.query or {}), "results.material.material_id": {"any": ids}}
-        records_store = root.records
 
     # 1. index: one paginated scan for all material_ids
     with timer.stage("query_index", n_material_ids=len(ids)) as t:
@@ -593,7 +583,7 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
 
     # unchanged materials: same sampled entries and settings as their record
     with timer.stage("records_check") as t:
-        stored = records_store.get_many(sample)
+        stored = root.records.get_many(sample)
         fps = {m: fingerprint(es, settings) for m, es in sample.items()}
         unchanged = {m for m, r in stored.items()
                      if not settings.force_recompute and r.get("fingerprint") == fps[m]}
@@ -606,24 +596,37 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
         f"{len(sample)}/{len(ids)} material_ids; {len(unchanged)} unchanged, "
         f"{len(entry_ids)} entries of {len(todo)} materials to fetch")
 
-    # 2. fetch: archives in batches (cache in work/entries.jsonl)
+    # 2. fetch: one archive read per entry, in batches (cache in work)
     calls: list = []
     with timer.stage("query_fetch", n_entries_sampled=len(entry_ids)) as t:
         n0 = _n_requests(client)
         fstats: dict = {}
-        fetched, missing = fetch_entries(
+        records, _ = fetch_entries(
             _timed_fetch(client.fetch_archives, client, "archive", calls), entry_ids,
-            work / "entries.jsonl", log=log,
-            fetch_system=_timed_fetch(getattr(client, "fetch_systems", None), client,
-                                      "system", calls),
-            stats=fstats)
-        req_s = sum(c[1] for c in calls)
-        archive_ids = fstats.pop("archive_material_ids", {})
-        failures = fstats.pop("failures", {})
-        timer.counts["cells"] = dict(fstats["cells"],
-                                     n_matid_computed_now=fstats["n_matid_computed"])
+            work / FETCHED, log=log, stats=fstats, min_interval_s=min_interval_s)
         t.update(n_requests=_n_requests(client) - n0, n_fetch_calls=len(calls),
-                 request_s=req_s, n_matid_computed=fstats["n_matid_computed"])
+                 request_s=sum(c[1] for c in calls),
+                 n_not_fetched=len(fstats["not_fetched"]))
+
+    # reported, not resolved: topology labels not where expected, and
+    # results.material.symmetry vs the conventional cell's symmetry
+    order = {e: r["topology_order_unexpected"] for e, r in sorted(records.items())
+             if r.get("topology_order_unexpected")}
+    disagree = [{"entry_id": e, **r["symmetry_disagreement"]}
+                for e, r in sorted(records.items()) if r.get("symmetry_disagreement")]
+    if order:
+        timer.count_warning("topology labels not at the expected position")
+        warn(f"{len(order)} entries have topology labels elsewhere than expected "
+             "('original' first, 'conventional cell' last; selected by label): "
+             + "; ".join(f"{e}: {', '.join(v)}" for e, v in list(order.items())[:3]))
+    if disagree:
+        timer.count_warning("results.material.symmetry disagrees with the "
+                            "conventional cell")
+        warn(f"{len(disagree)} entries: space group of results.material.symmetry "
+             "differs from the conventional cell's (not resolved; the "
+             "conventional cell's is used): " + "; ".join(
+                 f"{d['entry_id']}: {d['material']} vs {d['conventional_cell']}"
+                 for d in disagree[:3]))
 
     # material_id checks: the index (queried) id vs the archive's, and NOMAD's
     # id recomputed for entries whose archive has none (material_ids.py).
@@ -631,8 +634,61 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
     with timer.stage("query_material_id_check") as t:
         n0 = _n_requests(client)
         t.update(_check_material_ids(
-            todo, archive_ids, work / "material_ids.jsonl", client, timer, log))
+            todo, fstats["archive_material_ids"], work / "material_ids.jsonl",
+            client, timer, log))
         t["n_requests"] = _n_requests(client) - n0
+
+    return {"material_ids": ids, "sample": sample, "totals": totals,
+            "fingerprints": fps, "unchanged": sorted(unchanged), "todo": todo,
+            "not_fetched": fstats["not_fetched"],
+            "topology_order_unexpected": order, "symmetry_disagreements": disagree,
+            "calls": [[list(c[0]), c[1], c[2], c[3]] for c in calls],
+            "index_s": index_s}
+
+
+def compute_materials(fetched: dict, root, settings=None, *, work: Path,
+                      make_calc: Callable = EntryMBTR, source: str = "", log=print,
+                      warn=None, timer: PipelineTimer = None) -> dict:
+    """Second half of step 1 (layout.py): CPU only, no network, any subset
+    of materials in parallel with any other. ``fetched`` is fetch_materials'
+    result, ``work`` the same directory (the fetched entries).
+
+    Per entry its structure (nomad_data.resolve_structure: archive, else
+    MatID); per material the representative and its symmetry -> a record in
+    ``root``'s records store; the representative's MBTR -> a row in the
+    feature store. Unchanged materials only get their n_entries updated, and
+    an MBTR if the feature store has none.
+
+    A material or entry that fails does not fail the run: it is listed in
+    the report's ``failures`` ({material_id, entry_id, stage, reason}).
+    Returns the report (counts, problems, failures, ``descriptor_hash``)."""
+    from .jsonstore import new_generation, new_tag
+    from .records import make_record, representative_from_record
+
+    root, settings, timer = _prepare(root, settings, warn, timer)
+    warn = warn or log
+    t0 = time.perf_counter()
+    work = Path(work)
+    ids = list(fetched["material_ids"])
+    sample, totals, fps = fetched["sample"], fetched["totals"], fetched["fingerprints"]
+    todo, unchanged = fetched["todo"], set(fetched["unchanged"])
+    entry_ids = [e for m in sorted(todo) for e in sorted(todo[m])]
+    material_of = {e: m for m, es in todo.items() for e in es}
+    failures: list[dict] = []
+
+    def fail(stage, reason, material_id=None, entry_id=None):
+        failures.append({"material_id": material_id or material_of.get(entry_id),
+                         "entry_id": entry_id, "stage": stage, "reason": str(reason)})
+
+    # 3. structure per entry: archive, else MatID
+    with timer.stage("structures", n_entries=len(entry_ids)) as t:
+        sstats: dict = {}
+        entries, no_structure = resolve_entries(
+            read_fetched(work / FETCHED, entry_ids), entry_ids, work / STRUCTURES,
+            log=log, stats=sstats)
+        timer.counts["cells"] = dict(sstats["cells"],
+                                     n_matid_computed_now=sstats["n_matid_computed"])
+        t.update(n_matid_computed=sstats["n_matid_computed"])
 
     with timer.stage("group_entries"):
         # by the material_id the entry was QUERIED for (search index). The
@@ -641,61 +697,86 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
         groups = defaultdict(list)
         for m, es in todo.items():
             for e in es:
-                r = fetched.get(e)
+                r = entries.get(e)
                 if r is not None:
                     groups[m].append(dict(r, material_id=m,
-                                          archive_material_id=r.get("material_id"),
-                                          conventional_source=cell_source(r)))
-        # every entry with a cell (NOMAD's or MatID's) is used; only real
+                                          archive_material_id=r.get("material_id")))
+        not_used = {**fetched["not_fetched"], **no_structure}
+        for e, reason in sorted(fetched["not_fetched"].items()):
+            fail("fetch", reason, entry_id=e)
+        for e, reason in sorted(no_structure.items()):
+            fail("structure", reason, entry_id=e)
+        missing: dict[str, int] = defaultdict(int)
+        examples: dict[str, list] = defaultdict(list)
+        for e, reason in sorted(not_used.items()):
+            cat = failure_category(reason)
+            missing[cat] += 1
+            examples[cat].append(e)
+        # every entry with a structure (archive or MatID) is used; only real
         # failures are reported, with a few example entry ids per reason
         if missing:
             timer.count_warning("sampled entries not used")
             warn(f"{sum(missing.values())} of {len(entry_ids)} sampled entries not "
-                 "used (no conventional cell from NOMAD or MatID): " + "; ".join(
-                     f"{n} x {r} (e.g. {', '.join(failures.get(r, [])[:3])})"
+                 "used (no structure from the archive or MatID): " + "; ".join(
+                     f"{n} x {r} (e.g. {', '.join(examples[r][:3])})"
                      for r, n in sorted(missing.items(), key=lambda kv: -kv[1])))
 
     with timer.stage("query_accounting") as t:
-        t.update(_record_query_timings(timer, ids, todo, totals, groups, calls,
-                                       index_s))
+        t.update(_record_query_timings(
+            timer, ids, todo, totals, groups,
+            [(c[0], c[1], c[2], c[3]) for c in fetched["calls"]], fetched["index_s"]))
 
-    # 3. representative + symmetry -> record, per material
+    # 4. representative + symmetry -> record, per material
     built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     reps = {}
     with timer.stage("representative", n_materials=len(groups)):
         sel = defaultdict(int)
         for i, (m, es) in enumerate(sorted(groups.items())):
-            # first call imports scipy/sklearn: kept out of the statistics
-            with timer.item("representative", material_id=m, n_structures=len(es),
-                            warmup=i == 0):
-                reps[m] = select_representative(m, es,
-                                                min_samples=settings.min_samples)
+            try:
+                # first call imports scipy/sklearn: kept out of the statistics
+                with timer.item("representative", material_id=m,
+                                n_structures=len(es), warmup=i == 0):
+                    reps[m] = select_representative(m, es,
+                                                    min_samples=settings.min_samples)
+            except Exception as exc:  # noqa: BLE001  (one material, not the run)
+                fail("representative", f"{type(exc).__name__}: {exc}", material_id=m)
+                continue
             r = reps[m]
             sel[r.stats["selection"]] += 1
             sel["ties_broken"] += r.stats.get("n_tied", 1) > 1
             sel["dbscan_degenerate"] += bool(r.stats.get("dbscan_degenerate"))
             sel["rep_cell_" + str(r.entry.get("conventional_source"))] += 1
         timer.counts["representative"] = dict(sel)
+    stored = root.records.get_many(unchanged)
     with timer.stage("records", n_materials=len(reps)) as t:
         new_records = {}
         for i, (m, rep) in enumerate(sorted(reps.items())):
-            with timer.item("symmetry", material_id=m, warmup=i == 0):
-                new_records[m] = make_record(
-                    rep, totals.get(m, 0), fps[m], engine=settings.symmetry_engine,
-                    source=source, built_at=built_at, warn=warn)
+            try:
+                with timer.item("symmetry", material_id=m, warmup=i == 0):
+                    new_records[m] = make_record(
+                        rep, totals.get(m, 0), fps[m], engine=settings.symmetry_engine,
+                        source=source, built_at=built_at, warn=warn)
+            except Exception as exc:  # noqa: BLE001  (one material, not the run)
+                fail("record", f"{type(exc).__name__}: {exc}", material_id=m)
         # unchanged materials: only n_entries can have changed
         n_updated = 0
-        for m in unchanged:
+        for m in sorted(set(stored) & unchanged):
             total = max(int(totals.get(m, 0)), stored[m]["n_entries_sampled"])
             if stored[m]["n_entries"] != total:
                 new_records[m] = dict(stored[m], n_entries=total,
                                       source_n_entries_at_augment=total)
                 n_updated += 1
-        records_store.put_many((new_records[m] for m in sorted(new_records)),
-                               generation=new_generation(), tag=new_tag())
+        root.records.put_many((new_records[m] for m in sorted(new_records)),
+                              generation=new_generation(), tag=new_tag())
         t.update(n_written=len(new_records), n_n_entries_updated=n_updated)
 
-    all_records = {**{m: stored[m] for m in unchanged}, **new_records}
+    all_records = {**{m: stored[m] for m in set(stored) & unchanged}, **new_records}
+    no_usable = sorted(set(ids) - set(all_records))
+    for m in no_usable:
+        if m not in {f["material_id"] for f in failures
+                     if f["stage"] in ("representative", "record")}:
+            fail("material", "no entries in the index" if m not in sample
+                 else "no usable entries", material_id=m)
     report = {"n_material_ids": len(ids), "n_materials": len(all_records),
               "n_unchanged": len(unchanged), "n_records_written": len(new_records),
               "n_entries_in_nomad": sum(totals.get(m, 0) for m in sample),
@@ -703,13 +784,16 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
               "n_entries_fetched": len(entry_ids),
               "n_entries_used": (sum(len(es) for es in groups.values())
                                  + sum(len(stored[m]["source_entry_ids"])
-                                       for m in unchanged)),
-              "entries_not_used": missing,
-              "no_usable_entries": sorted(set(ids) - set(all_records))}
+                                       for m in set(stored) & unchanged)),
+              "entries_not_used": dict(missing),
+              "no_usable_entries": no_usable,
+              "failures": failures,
+              "symmetry_disagreements": fetched.get("symmetry_disagreements", []),
+              "topology_order_unexpected": fetched.get("topology_order_unexpected", {})}
     if not all_records:
         return report
 
-    # 4. mbtr of every representative (unchanged ones only if missing)
+    # 5. mbtr of every representative (unchanged ones only if missing)
     with timer.stage("mbtr_setup") as t:      # dscribe import + descriptor setup
         calc = make_calc(resolve_species(settings.species, {}))
         store = root.features(calc)
@@ -722,12 +806,43 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
                                                  force=settings.force_recompute)
         t.update(timer.counts["mbtr"],
                  compute_s=sum(r["duration_s"] for r in timer.items["mbtr"][n_items:]))
+    for m, reason in sorted(rejected.items()):
+        fail("mbtr", reason, material_id=m)
     report.update(n_mbtr_computed=n_new, n_without_mbtr=len(rejected),
                   mbtr_problems={m: str(r) for m, r in rejected.items()},
                   with_mbtr=sorted(with_vec), descriptor_hash=calc.hash,
                   feature_store=str(store.root),
                   seconds=round(time.perf_counter() - t0, 1))
     return report
+
+
+def process_materials(client, material_ids: Iterable[str], root, settings=None, *,
+                      work: Path | None = None, make_calc: Callable = EntryMBTR,
+                      source: str = "", log=print, warn=None,
+                      timer: PipelineTimer = None, min_interval_s: float = 0.0) -> dict:
+    """Step 1 of 3 (see layout.py): fetch_materials + compute_materials, per
+    material, independent of all other materials, so any subset can run in
+    parallel with any other.
+
+    client    a MaterialsDataSource (local folder, API, NOMAD storage)
+    root      layout.MaterialsRoot or a directory
+    work      directory for the fetched-archive cache (FETCHED) and the
+              MatID structures (STRUCTURES); default: a temporary one
+    Returns the report (counts, problems, failures, ``descriptor_hash``)."""
+    import tempfile
+
+    if work is None:
+        with tempfile.TemporaryDirectory(prefix="nomad-materials-") as tmp:
+            return process_materials(client, material_ids, root, settings,
+                                     work=Path(tmp), make_calc=make_calc,
+                                     source=source, log=log, warn=warn, timer=timer,
+                                     min_interval_s=min_interval_s)
+    root, settings, timer = _prepare(root, settings, warn, timer)
+    fetched = fetch_materials(client, material_ids, root, settings, work=work,
+                              log=log, warn=warn, timer=timer,
+                              min_interval_s=min_interval_s)
+    return compute_materials(fetched, root, settings, work=work, make_calc=make_calc,
+                             source=source, log=log, warn=warn, timer=timer)
 
 
 def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict = None,

@@ -14,11 +14,13 @@ NOMAD (nomad-lab normalizing/material.py + nomad-normalizer-plugin-system
 
 The functions below reuse nomad's normalized_atom_labels, material_id_bulk and
 the configured tolerance, so only the system choice and the Atoms
-construction are re-implemented. The same chain (representative_system ->
-atoms_from_archive_system -> symmetry_analyzer) gives the MatID conventional
-cells of entries without a NOMAD one (nomad_data.conventional_from_system):
-NOMAD's structure_conventional is get_conventional_system() of this same
-SymmetryAnalyzer (nomad normalizing/results.py, structures_bulk). Representative system: the one flagged
+construction are re-implemented. atoms_from_archive_system ->
+symmetry_analyzer also gives the MatID structures of entries whose archive
+lacks the conventional cell, symmetry or Wyckoff sets
+(nomad_data.matid_structure), from NOMAD's representative system (the
+topology's "original", or run[0].system[-1] when flagged): NOMAD's conventional cell is
+get_conventional_system() of this same SymmetryAnalyzer (nomad
+normalizing/results.py, structures_bulk). Representative system: the one flagged
 ``is_representative`` by NOMAD, else the last one (NOMAD's own fallback when
 no workflow/calculation points to a system).
 
@@ -55,10 +57,12 @@ def symmetry_tolerance() -> float:
 
 
 def cell_method() -> str:
-    """Identifies how MatID conventional cells are computed; stored with each
-    cell, cached cells with another value are recomputed. Change the prefix
-    whenever the chain changes."""
-    return f"nomad-repr-system/matid-conventional/symmetry_tol={symmetry_tolerance()}"
+    """Identifies how MatID structures (conventional cell, symmetry, Wyckoff
+    sets; nomad_data.matid_structure) are computed; stored with each, cached
+    ones with another value are recomputed. Change the prefix whenever the
+    chain changes."""
+    return ("representative-system/matid-conventional+symmetry+wyckoff/"
+            f"symmetry_tol={symmetry_tolerance()}")
 
 
 def representative_system(systems: list) -> dict | None:

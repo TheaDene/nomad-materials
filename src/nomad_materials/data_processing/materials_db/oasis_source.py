@@ -31,7 +31,7 @@ from collections.abc import Iterable, Iterator
 
 from .local_source import MATERIAL_ID_KEY
 from .material_ids import REPR_SYSTEM_REQUIRED
-from .nomad_data import ARCHIVE_REQUIRED, SYSTEM_REQUIRED
+from .nomad_data import ARCHIVE_REQUIRED
 
 # parser_name of the materials parser's own entries (MaterialsEntry)
 EXCLUDED_PARSERS = frozenset({"nomad_materials.parsers:materials_parser_entry_point"})
@@ -200,9 +200,6 @@ class NomadInternalSource:
                         continue
             finally:
                 files.close()
-
-    def fetch_systems(self, entry_ids, **_):
-        return self.fetch_archives(entry_ids, required=SYSTEM_REQUIRED, label="system")
 
     def fetch_representative_systems(self, entry_ids, **_):
         return self.fetch_archives(entry_ids, required=REPR_SYSTEM_REQUIRED,

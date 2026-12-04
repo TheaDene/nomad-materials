@@ -5,8 +5,9 @@ Representative selection: port of analyze_material_similarity.py
 the same entry as a verbatim copy of the original.
 
 Only change in where the inputs come from: the conventional-cell parameters
-are NOMAD's own (results.properties.structures.structure_conventional, also
-computed with MatID), so nothing is recomputed here.
+are those of each entry's structure (nomad_data.resolve_structure: NOMAD's
+conventional cell from results.material.topology, or MatID on the original),
+so nothing is recomputed here.
 
 The selection METHOD is expected to change (deduplication, weighting by
 independent sources); it is isolated in ``select_from_cellpars`` so that is

@@ -18,7 +18,7 @@ pytest.importorskip("matid")
 pytest.importorskip("nomad")
 from ase.build import bulk  # noqa: E402
 from nomad.datamodel import EntryArchive, EntryMetadata  # noqa: E402
-from nomad_fakes import FakeCalc  # noqa: E402
+from nomad_fakes import FakeCalc, si_diamond_results  # noqa: E402
 
 from nomad_materials.data_processing.materials_db import mbtr as M  # noqa: E402
 from nomad_materials.data_processing.materials_db.ego_graph import (  # noqa: E402
@@ -31,12 +31,8 @@ FILE_1, FILE_2 = ["A1", "A2"], ["B1", "B2"]
 
 def conventional_hit(eid, mid):
     at = bulk("Si", "diamond", a=LATTICE[mid], cubic=True)
-    return {"entry_id": eid, "archive": {"metadata": {"entry_id": eid}, "results": {
-        "material": {"material_id": mid, "elements": ["Si"]},
-        "properties": {"structures": {"structure_conventional": {
-            "lattice_vectors": (np.asarray(at.cell) * 1e-10).tolist(),
-            "cartesian_site_positions": (at.positions * 1e-10).tolist(),
-            "species_at_sites": at.get_chemical_symbols()}}}}}}
+    return {"entry_id": eid, "archive": {"metadata": {"entry_id": eid},
+                                         "results": si_diamond_results(at, mid)}}
 
 
 class FakeClient:

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Iterator, Optional
 
-from .nomad_data import ARCHIVE_REQUIRED, SYSTEM_REQUIRED
+from .nomad_data import ARCHIVE_REQUIRED
 
 CENTRAL_API = "https://nomad-lab.eu/prod/v1/api/v1"
 
@@ -155,8 +155,9 @@ class NomadClient:
     def fetch_archives(self, entry_ids: list[str], *, owner: str = "public",
                        required: Optional[dict] = None,
                        label: str = None) -> list[dict]:
-        """The archive sections the pipeline needs (nomad_data.ARCHIVE_REQUIRED,
-        or ``required``) for the given entries, in one request."""
+        """The archive sections the pipeline needs (nomad_data.ARCHIVE_REQUIRED:
+        everything of an entry in one read: results.material with its topology), or
+        ``required``, for the given entries, in one request."""
         hits, cursor, n_page = [], None, 0
         while True:          # follows pages in case the server caps page_size
             pagination = {"page_size": len(entry_ids)}
@@ -169,7 +170,7 @@ class NomadClient:
                 "required": required or ARCHIVE_REQUIRED, "pagination": pagination},
                 timeout=600)
             self._report("entries/archive/query", query, page, len(entry_ids), n_page,
-                         label or ("system" if required else "archive"),
+                         label or ("other" if required else "archive"),
                          time.perf_counter() - t, self.n_requests - n0)
             n_page += 1
             hits += page.get("data", [])
@@ -193,11 +194,6 @@ class NomadClient:
             n_entry_ids=len(eids) if eids is not None else None,
             required=required, response_bytes=self._last_bytes,
             duration_s=seconds, attempts=attempts)
-
-    def fetch_systems(self, entry_ids: list[str], *, owner: str = "public") -> list[dict]:
-        """The last run.system of the given entries (nomad_data.SYSTEM_REQUIRED),
-        for computing the conventional cell where NOMAD has none."""
-        return self.fetch_archives(entry_ids, owner=owner, required=SYSTEM_REQUIRED)
 
     def fetch_representative_systems(self, entry_ids: list[str], *,
                                      owner: str = "public") -> list[dict]:

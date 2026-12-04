@@ -1,9 +1,18 @@
 """A fake NOMAD API client for parser/processing tests (no network).
 
+Hits look like the API's for nomad_data.ARCHIVE_REQUIRED: both structures in
+results.material.topology, the "original" as atoms_ref with its atoms at the
+referenced path (run[0].system[0].atoms), as the API resolves it.
+
 Two diamond-Si materials, a = 5.47 A:
-  Q  entries q1, q2: NOMAD's conventional cell in the archive
-  R  entries r1, r2: no NOMAD cell; the pipeline computes one with MatID from
-     the representative run.system (a 2-atom primitive cell)
+  Q  entries q1, q2: topology with "original" and "conventional cell" (atoms,
+     symmetry with Wyckoff sets): structure_source 'archive'
+  R  entries r1, r2: topology with "original" only: cell, symmetry and
+     Wyckoff sets from MatID on the original (a 2-atom primitive cell):
+     structure_source 'matid'
+
+``si_diamond_results`` is the archive ``results`` of a diamond-Si entry with
+a complete conventional cell, for the other tests' fakes.
 """
 import numpy as np
 import scipy.sparse as sp
@@ -12,38 +21,71 @@ from ase.build import bulk
 A_SI = 5.47                              # Angstrom
 MATERIALS = {"Q": ["q1", "q2"], "R": ["r1", "r2"]}
 SOURCE = {"Q": "nomad", "R": "matid"}
+ORIGINAL_REF = "/run/0/system/0/atoms"   # where NOMAD's atoms_ref points
 
 
 def _material(mid):
     return {"material_id": mid, "elements": ["Si"]}
 
 
+SI_DIAMOND_SYMMETRY = {"space_group_number": 227, "space_group_symbol": "Fd-3m",
+                       "crystal_system": "cubic", "bravais_lattice": "cF",
+                       "point_group": "m-3m"}
+
+
+def atoms_dict(atoms, periodic=True):
+    """run.system.atoms / topology atoms (archive JSON, SI units)."""
+    return {"labels": atoms.get_chemical_symbols(),
+            "positions": (atoms.positions * 1e-10).tolist(),
+            "lattice_vectors": (np.asarray(atoms.cell) * 1e-10).tolist(),
+            "periodic": [periodic] * 3}
+
+
+def conventional_topology(at, symmetry=None, wyckoff=True) -> dict:
+    """The "conventional cell" topology entry NOMAD writes for ``at``."""
+    sym = dict(symmetry or SI_DIAMOND_SYMMETRY)
+    if wyckoff:
+        sym["wyckoff_sets"] = [{"wyckoff_letter": "a", "element": "Si",
+                                "indices": list(range(len(at)))}]
+    return {"label": "conventional cell", "atoms": atoms_dict(at), "symmetry": sym}
+
+
+def original_topology(ref=ORIGINAL_REF) -> dict:
+    return {"label": "original", "atoms_ref": ref}
+
+
+def si_diamond_results(at, material_id=None, *, original_ref=None) -> dict:
+    """``results`` of a diamond-Si archive whose topology has a conventional
+    cell (``at``, cubic) with symmetry and Wyckoff sets: everything taken
+    from the archive. With ``original_ref``, an "original" entry first."""
+    topology = ([original_topology(original_ref)] if original_ref else []) \
+        + [conventional_topology(at)]
+    material = {"elements": ["Si"], "symmetry": dict(SI_DIAMOND_SYMMETRY),
+                "topology": topology}
+    if material_id is not None:
+        material["material_id"] = material_id
+    return {"material": material}
+
+
+def _run(prim):
+    return [{"system": [{"is_representative": True, "atoms": atoms_dict(prim)}]}]
+
+
 def nomad_cell_hit(eid, mid):
     at = bulk("Si", "diamond", a=A_SI, cubic=True)
-    return {"entry_id": eid, "archive": {"metadata": {"entry_id": eid}, "results": {
-        "material": _material(mid),
-        "properties": {"structures": {"structure_conventional": {
-            "lattice_vectors": (np.asarray(at.cell) * 1e-10).tolist(),
-            "cartesian_site_positions": (at.positions * 1e-10).tolist(),
-            "species_at_sites": at.get_chemical_symbols()}}}}}}
+    return {"entry_id": eid, "archive": {
+        "metadata": {"entry_id": eid},
+        "results": si_diamond_results(at, mid, original_ref=ORIGINAL_REF),
+        "run": _run(bulk("Si", "diamond", a=A_SI))}}
 
 
 def no_cell_hit(eid, mid):
-    return {"entry_id": eid, "archive": {"metadata": {"entry_id": eid}, "results": {
-        "material": _material(mid),
-        "properties": {"structures": {"structure_original": {}}}}}}
-
-
-def system_hit(eid, mid):
-    prim = bulk("Si", "diamond", a=A_SI)
+    """Topology with the original only (atoms by reference)."""
     return {"entry_id": eid, "archive": {
         "metadata": {"entry_id": eid},
-        "results": {"material": _material(mid)},
-        "run": [{"system": [{"is_representative": True, "atoms": {
-            "labels": prim.get_chemical_symbols(),
-            "positions": (prim.positions * 1e-10).tolist(),
-            "lattice_vectors": (np.asarray(prim.cell) * 1e-10).tolist(),
-            "periodic": [True] * 3}}]}]}}
+        "results": {"material": {**_material(mid),
+                                 "topology": [original_topology()]}},
+        "run": _run(bulk("Si", "diamond", a=A_SI))}}
 
 
 def material_of(eid):
@@ -61,9 +103,6 @@ class FakeClient:
     def fetch_archives(self, ids):
         return [nomad_cell_hit(e, material_of(e)) if SOURCE[material_of(e)] == "nomad"
                 else no_cell_hit(e, material_of(e)) for e in ids]
-
-    def fetch_systems(self, ids):
-        return [system_hit(e, material_of(e)) for e in ids]
 
 
 CONFIG = '{"material_ids": ["Q", "R"], "max_per_material": 5}\n'

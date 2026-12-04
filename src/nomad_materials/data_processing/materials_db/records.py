@@ -29,7 +29,11 @@ from .representative import Representative
 #   3: multiplicity, site_symmetry, coordinates, position in the Wyckoff sets
 #   4: symmetry at NOMAD's 0.1 A (was MatID's default 0.4 A), plus parent_*
 #      symmetry at 0.4 A (_builder.SYMMETRY_TOL, PARENT_SYMMETRY_TOL)
-RECORD_VERSION = 4
+#   5: structure per entry from results.material.topology: the conventional
+#      cell (cell, symmetry, Wyckoff sets) or all from MatID on the original;
+#      the representative's
+#      structure_source, symmetry and Wyckoff sets in record["structure"]
+RECORD_VERSION = 5
 
 
 def fingerprint(sampled_entry_ids, settings) -> str:
@@ -95,8 +99,15 @@ def make_record(rep: Representative, n_entries_total: int, fp: str, *,
         "source_entry_ids": list(rep.source_entry_ids),
         # as the archive lists them; compared for same_element_set
         "elements": list(e.get("elements") or sorted(set(e["symbols"]))),
+        # the representative entry's structure as its source gives it:
+        # structure_source 'archive' (cell, symmetry and Wyckoff sets from the
+        # archive) or 'matid' (all three from MatID). record["symmetry"] below
+        # is still recomputed with symmetry_engine (ACTION_PLAN.md decision 7)
         "structure": {"symbols": e["symbols"], "cell": e["cell"], "frac": e["frac"],
-                      "conventional_source": e.get("conventional_source")},
+                      "conventional_source": e.get("conventional_source"),
+                      "structure_source": e.get("structure_source"),
+                      "symmetry": e.get("symmetry"),
+                      "wyckoff_sets": e.get("wyckoff_sets")},
     }
     arrays = structure_arrays(record)
     counts = Builder.counts_of(arrays["numbers"])
@@ -120,7 +131,8 @@ def representative_from_record(record: dict) -> Representative:
     s = record["structure"]
     entry = {"entry_id": record["representative_entry_id"], "symbols": s["symbols"],
              "cell": s["cell"], "frac": s["frac"], "elements": record["elements"],
-             "conventional_source": s.get("conventional_source")}
+             "conventional_source": s.get("conventional_source"),
+             "structure_source": s.get("structure_source")}
     return Representative(record["material_id"], record["representative_entry_id"],
                           record["n_entries_sampled"], record["source_entry_ids"],
                           entry, record["representative_mode"],
