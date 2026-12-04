@@ -1,8 +1,7 @@
 # Replacing the materials parser by a NOMAD Action
 
-Status 2026-12-04: steps 1–3 committed (branch `materials-action`); step 4
-(topology rule + NOMAD 1.0.0 fallback) implemented, not committed, waiting for
-review. Steps 5–11 open.
+Status 2026-12-04: steps 1–4 committed (branch `materials-action`); step 5
+implemented, not committed, waiting for review. Steps 6–11 open.
 
 ## Approach
 
@@ -156,8 +155,8 @@ action_artifacts_dir()/materials/
      schema, NOMAD's `validate_action_arg`, validation, run_id safety,
      `to_config`, naming, continue-as-new input, no settable internal fields.
 
-4. **Split `process_materials` into fetch and compute** (done, topology
-   rule 2026-12-04; not committed, waiting for review).
+4. **Split `process_materials` into fetch and compute** (done, committed
+   6c313f0).
    - **`pipeline.fetch_materials`** (I/O only; serial in production). Index
      query, fingerprint check, then ONE archive read per entry
      (`nomad_data.ARCHIVE_REQUIRED`): `results.material` (topology: label,
@@ -346,23 +345,75 @@ action_artifacts_dir()/materials/
      without topology refused), `tests/test_oasis_source.py`; fakes are
      API-shaped topology archives (`tests/nomad_fakes.py`).
 
-5. **Activities** (idempotent: skip existing output; heartbeats on long
-   loops; heavy imports inside the functions).
+5. **Activities** (done 2026-12-04, not committed, waiting for review).
+   `actions/materials/activities.py`, `run_state.py`, `uploads.py`.
+   - Synchronous functions (NOMAD's worker runs them in its thread pool),
+     Temporal names prefixed `nomad_materials.materials.` (no clash with
+     other plugins), one `<Name>Input` each; they take `run_id` (and
+     `chunk_index`) and read everything else from the run directory.
+   - Each skips work whose done marker exists, writes atomically, and is
+     idempotent (tested: every activity twice gives the same files).
+   - Heartbeats: NOMAD's `activity_heartbeat` (background thread) for the
+     whole activity, every `heartbeat_interval_s` (30 s); plus a heartbeat
+     with a message before every rate-limit wait.
+   - Errors: `RunConfigError` (another user, changed configuration, unknown
+     run, mixed descriptors) → non-retryable `ApplicationError`; everything
+     else retryable.
+   - Options: the entry point with this installation's nomad.yaml options
+     (`config.get_plugin_entry_point`); stores in `cache_dir`, else
+     `<action artifacts dir>/materials/stores`; runs in
+     `<action artifacts dir>/materials/runs/<run_id>/` (layout in
+     `run_state.py`).
 
-   | activity | input | does |
-   |---|---|---|
-   | `prepare_run` | `PrepareRunInput` | run dir, config.json + hash check, chunks, prune orphans → n_chunks |
-   | `fetch_chunk` | `FetchChunkInput` | step 4 fetch |
-   | `compute_chunk` | `ComputeChunkInput` | step 4 compute |
-   | `compute_neighbors` | `ComputeNeighborsInput` | lists to compute + `compute_neighbours` (1 block; blocks later) |
-   | `create_upload` | `CreateUploadInput` | skip if upload.json exists; else `Upload.create`, write upload.json at once |
-   | `build_entries_chunk` | `BuildEntriesChunkInput` | archives with entry ids of the new upload → `archives/<i>/` |
-   | `start_processing` | `StartProcessingInput` | `process_upload(file_operations=ADD archives/)` unless processing.json says started |
-   | `get_processing_status` | `GetProcessingStatusInput` | short: upload's processing state → processing.json |
-   | `finalize_run` | `FinalizeRunInput` | timing + failures summary → result.json, action log |
+   | activity | does |
+   |---|---|
+   | `prepare_run` | new: chunks (`chunk_size`), prune deleted materials (oasis source) → `stale.json`, then `config.json` with the config hash. Prepared: check user and hash (input without material_ids: the run's own settings), return phase + next chunk from the done markers |
+   | `fetch_chunk` | `pipeline.fetch_materials` → `fetch/<i>/fetch.json` |
+   | `compute_chunk` | `pipeline.compute_materials` → `compute/<i>.json`, failures |
+   | `compute_neighbors` | lists to compute (run's materials + stale) → `compute_neighbours` (1 block) → `neighbors.json` |
+   | `create_upload` | upload id = hash of the run id, written to `upload.json` BEFORE `Upload.create`; a retry finds the upload. Then the planned entry id (upload id + mainfile) of every material with a record into the entry-location store, so entries link across chunks |
+   | `build_entries_chunk` | `archives/chunk-<i>/<material_id>.archive.json` (= mainfile in the upload), entry ids of the upload; materials without record → failures |
+   | `start_processing` | ADD `archives/` to the upload + process, once (`processing.json`; also after a crash between the two: an upload already processing or holding the entries is not started again); no files → finished at once |
+   | `get_processing_status` | short; done when NOMAD is not processing and has processed an entry per file, or failed |
+   | `finalize_run` | merge `failures/*.jsonl` → `failures.jsonl`, sums, activity seconds → `result.json`; returns `MaterialsWorkflowOutput` |
 
-   `create_upload` runs after the neighbors, just before the entries: a run
-   that fails earlier leaves no empty upload behind.
+   - **Rate limits (429)**, `NomadClient`: as in extend_dataset —
+     Retry-After, else 5 · 2^(n−1) s up to 120 s, the same request again,
+     the waits do not count against `attempts`. Capped per activity by
+     `rate_limit_max_wait_s` (entry point, default 1800 s); beyond it
+     `RateLimitAPIError`, which Temporal retries after
+     `retry_initial_interval_s` (60 s, doubling, at most
+     `retry_max_interval_s` 1800 s). The entry point refuses an
+     `activity_timeout_s` below twice the cap (default 6 h vs 30 min) and a
+     `heartbeat_timeout_s` below three heartbeat intervals.
+   - **Index paging**: page-size ladder 5000 → 1000 → 200 on timeouts/5xx
+     (`INDEX_PAGE_LADDER`), every page starting at 5000; rate limits do not
+     shrink pages. No checkpoint file: the done markers are the resume
+     point.
+   - **Checkpoint within a chunk: not needed.** `fetch_entries` already
+     appends every archive batch to `fetch/<i>/fetched.jsonl` and a retry
+     fetches only what is missing; only the index scan of the chunk is
+     repeated (seconds). A chunk of 500 materials × 20 entries = 10,000
+     archives ≈ 200 requests ≈ 40 min without rate limits.
+   - The retry policy and timeouts are applied where the workflow calls the
+     activities (step 6).
+   - Tests: `tests/actions/test_activities.py` (whole run with links across
+     chunks, every activity twice, interrupted after each step and resumed
+     = uninterrupted, resume refuses another user / configuration / changed
+     deployment options, upload created once also after a crash, processing
+     started once, failures collected, names and input models, timeout
+     validation, Temporal `ActivityEnvironment`);
+     `tests/test_materials_db_api.py` (429 waits, cap, 120 s maximum, page
+     ladder).
+   - **Downloads for step 10** (not started): only the si1k sample, into a
+     new folder (e.g. `local_data/si1k_topology`): 1000 materials, 67,119
+     index entries, 18,340 archives (≤ 20 per material). Measured on 200 of
+     them (live, 2026-12-04): 16.4 KB per archive on average (median
+     4.5 KB, max 321 KB) → about 300 MB; 11 s per request of 50 →
+     about 70 min of requests, plus the index scan (a few minutes) and the
+     rate-limit waits the central API imposes after roughly 11k archives
+     (earlier: 5–30 min each), so about 1.5–2.5 h. si10k and alexandria
+     later.
 
 6. **Workflow.**
    - Phases (`Phase`): materials (fetch serial, compute up to
@@ -385,7 +436,8 @@ action_artifacts_dir()/materials/
    otherwise the neighbor links of the remaining entries (entry locations
    store) must be rebuilt first, or they point at deleted entries.
 
-8. **`MaterialsEntry.normalize` only copies and validates.** Today it runs
+8. **`MaterialsEntry.normalize` only copies and validates** (the RESOLVED
+   symmetry of step 4, never a record's own; see 10a). Today it runs
    MatID's `SymmetryAnalyzer` on the representative structure. Instead
    `build_entries` writes the cell, symmetry, Wyckoff sets and
    `structure_source` (archive/matid) of step 4 into the archive, and
@@ -416,6 +468,30 @@ action_artifacts_dir()/materials/
       entries the space-group agreement with MatID is reported as a
       statistic (not a failure).
 
+10a. **After the si1k comparison: one symmetry.** Records take the
+    resolved symmetry (archive or MatID, incl. Wyckoff sets; step 4)
+    instead of `records.make_record`'s own `symmetry_engine` computation;
+    remove `symmetry_engine` and its spglib fallback (option, settings,
+    fingerprint, `_builder.symmetry_and_topology` use). Step 8 copies this
+    RESOLVED symmetry, never a record's own.
+
 11. **Remove the parser** (separate change, after 10 passes): entry point,
     `parsers/` (whatever is still used moves to `materials_db`), nomad.yaml
     option, parser tests; reprocess the old `*.materials.json` uploads.
+
+## Before production (not now)
+
+Extrapolate from si1k to all chemistries (~4.3M materials) before the first
+production run:
+
+- non-zeros per MBTR row by number of elements and atoms (si1k: Si-heavy,
+  few elements; the k3 term grows with the element combinations);
+- storage of the feature store for 4M rows (shards, compaction) and of the
+  records, neighbor lists and entry locations;
+- `sparse_dot_topn` kNN time against N (blocked, `knn_cost.py` estimate
+  from Σ df² plus a timing run), and the memory per block.
+- **Packaging:** `src/nomad_materials/data_processing/` holds ~7.9 GB of
+  research scripts and data next to the pipeline (`materials_db/`). Before
+  any release move them out of `src/`, or exclude them from the wheel and
+  sdist (setuptools `exclude`/`MANIFEST.in`); locally they are ignored via
+  `.git/info/exclude`.

@@ -132,3 +132,99 @@ def test_fetch_entries_skips_single_entry_decode_failure(tmp_path, monkeypatch):
         ['bad'],
         ['good-2'],
     ]
+
+
+class _Response:
+    def __init__(self, status_code, headers=None, payload=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.reason = 'Too Many Requests' if status_code == 429 else 'OK'
+        self.text = ''
+        self.content = b'{}'
+        self._payload = payload or {'data': []}
+
+    def json(self):
+        return self._payload
+
+
+def _client(responses, **kw):
+    client = NomadClient(**kw)
+    sleeps, waits = [], []
+
+    class Session:
+        def post(self, *args, **kwargs):
+            return responses.pop(0)
+
+    client.s = Session()
+    client._sleep = sleeps.append
+    client.on_wait = waits.append
+    return client, sleeps, waits
+
+
+def test_rate_limit_waits_do_not_use_up_the_attempts():
+    """As dev_phd/extend_dataset: exponential waits (5, 10, 20 s ...) up to
+    120 s, the same request again, attempts untouched; on_wait before each
+    wait (heartbeats in an activity)."""
+    responses = [_Response(429)] * 3 + [_Response(200)]
+    client, sleeps, waits = _client(list(responses), attempts=1)
+    assert client._post('entries/archive/query', {}) == {'data': []}
+    assert sleeps == waits == [5.0, 10.0, 20.0]
+    assert client.rate_limit_waited_s == 35.0
+
+
+def test_rate_limit_wait_is_capped_and_then_retryable():
+    responses = [_Response(429)] * 10
+    client, sleeps, _ = _client(responses, rate_limit_max_wait_s=12.0)
+    with pytest.raises(RateLimitAPIError, match='waited 5 s of at most 12 s'):
+        client._post('entries/archive/query', {})
+    assert sleeps == [5.0]                      # 5 + 10 would exceed 12
+
+
+def test_rate_limit_single_wait_is_at_most_120_s():
+    responses = [_Response(429)] * 8 + [_Response(200)]
+    client, sleeps, _ = _client(responses, rate_limit_max_wait_s=10_000)
+    client._post('entries/query', {})
+    assert max(sleeps) == 120.0 and sleeps[:3] == [5.0, 10.0, 20.0]
+
+
+def test_index_pages_step_down_the_ladder_and_start_again_at_the_top():
+    from nomad_materials.data_processing.materials_db.nomad_api import (
+        INDEX_PAGE_LADDER,
+        TransientAPIError,
+    )
+
+    assert INDEX_PAGE_LADDER == (5000, 1000, 200)
+    client = NomadClient()
+    sizes = []
+    pages = iter([
+        {'data': [{'entry_id': 'e1', 'results': {'material': {'material_id': 'm'}}}],
+         'pagination': {'next_page_after_value': 'e1'}},
+        {'data': [{'entry_id': 'e2', 'results': {'material': {'material_id': 'm'}}}],
+         'pagination': {}},
+    ])
+    fail = {5000: 1, 1000: 1}           # first page: 5000 and 1000 fail once
+
+    def post(path, body, timeout=300):
+        size = body['pagination']['page_size']
+        sizes.append(size)
+        if fail.get(size):
+            fail[size] -= 1
+            raise TransientAPIError('504')
+        return next(pages)
+
+    client._post = post
+    assert list(client.iter_index({})) == [('e1', 'm'), ('e2', 'm')]
+    assert sizes == [5000, 1000, 200, 5000]
+
+
+def test_index_paging_gives_up_below_the_smallest_page():
+    from nomad_materials.data_processing.materials_db.nomad_api import TransientAPIError
+
+    client = NomadClient()
+
+    def post(path, body, timeout=300):
+        raise TransientAPIError('504')
+
+    client._post = post
+    with pytest.raises(TransientAPIError):
+        list(client.iter_index({}))

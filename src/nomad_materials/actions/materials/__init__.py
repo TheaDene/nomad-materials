@@ -8,7 +8,7 @@ passes; see ACTION_PLAN.md. The workflow and the activities are imported in
 ``load()`` only.
 """
 from nomad.actions import TaskQueue
-from pydantic import Field
+from pydantic import Field, model_validator
 from temporalio import workflow
 
 from nomad_materials.pipeline_options import PipelineOptions
@@ -58,6 +58,14 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
         description='Minimum seconds between two fetch requests (throttle for the '
                     'NOMAD API or a shared file system). 0 = no throttle.',
     )
+    rate_limit_max_wait_s: float = Field(
+        1800.0, ge=0,
+        description='Total time one activity may wait for the NOMAD API to stop '
+                    'rate-limiting (HTTP 429: Retry-After, else exponential up to '
+                    '120 s; these waits do not count as failed attempts). Beyond '
+                    'it the activity fails with a retryable error and Temporal '
+                    'retries it after its backoff.',
+    )
     # --- Temporal timeouts and retries ------------------------------------- #
     activity_timeout_s: int = Field(
         6 * 3600, ge=1,
@@ -73,10 +81,39 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
         description='Attempts per activity before the run fails (Temporal retries '
                     'forever by default). A failed run can be resumed.',
     )
+    retry_initial_interval_s: float = Field(
+        60.0, gt=0,
+        description='First wait before Temporal retries a failed activity; '
+                    'doubled for every further attempt.',
+    )
+    retry_max_interval_s: float = Field(
+        1800.0, gt=0,
+        description='Longest wait between two attempts of an activity.',
+    )
     poll_interval_s: int = Field(
         30, ge=1,
         description='Seconds between two checks of the upload processing.',
     )
+
+    @model_validator(mode='after')
+    def _timeouts_leave_room(self):
+        """An activity must be able to wait out its whole rate-limit budget
+        and still do its work; heartbeats come every heartbeat_interval_s."""
+        if self.activity_timeout_s < 2 * self.rate_limit_max_wait_s:
+            raise ValueError(
+                f'activity_timeout_s ({self.activity_timeout_s}) must be at least '
+                f'twice rate_limit_max_wait_s ({self.rate_limit_max_wait_s}): '
+                'the waits and the work both fit into one activity')
+        if self.heartbeat_timeout_s < 3 * self.heartbeat_interval_s:
+            raise ValueError(
+                f'heartbeat_timeout_s ({self.heartbeat_timeout_s}) must be at least '
+                f'three heartbeat intervals ({self.heartbeat_interval_s} s)')
+        return self
+
+    @property
+    def heartbeat_interval_s(self) -> float:
+        """Seconds between two heartbeats of a running activity."""
+        return 30.0
 
     def load(self):
         from nomad.actions.action import Action

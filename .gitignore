@@ -135,3 +135,6 @@ materials_page_wireframe.md
 
 # downloaded NOMAD archive data (materials_db/download.py)
 local_data/
+
+# caches of the materials pipeline (parser cache_dir, scripts)
+/.materials_cache*/

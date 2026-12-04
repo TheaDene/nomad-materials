@@ -156,6 +156,11 @@ class FinalizeRunInput(RunInput):
 # --------------------------------------------------------------------------- #
 # activity outputs (small: counts and states only)
 # --------------------------------------------------------------------------- #
+class CreateUploadOutput(BaseModel):
+    upload_id: str
+    created: bool = False          # False: it existed already (retry, resume)
+
+
 class PrepareRunOutput(BaseModel):
     """The run's size and, for a resumed run, where to continue: the first
     phase not finished and its first chunk not done (read from the done

@@ -17,6 +17,10 @@ from .nomad_data import ARCHIVE_REQUIRED
 
 CENTRAL_API = "https://nomad-lab.eu/prod/v1/api/v1"
 
+# search index page sizes tried in turn when a page fails (timeouts, 5xx):
+# each page starts again at the first
+INDEX_PAGE_LADDER = (5000, 1000, 200)
+
 # answers that mean "busy or too slow right now", not "wrong request"
 TRANSIENT_STATUS = {429, 502, 503, 504}
 HTTP_INTERNAL_SERVER_ERROR = 500
@@ -30,7 +34,9 @@ class TransientAPIError(RuntimeError):
 
 
 class RateLimitAPIError(RuntimeError):
-    """NOMAD continued rate-limiting the request after backoff retries."""
+    """NOMAD kept rate-limiting (HTTP 429) beyond the client's total wait
+    budget (``rate_limit_max_wait_s``). Retryable: the caller (download.py,
+    a Temporal activity) waits longer and tries again."""
 
 
 class ArchiveQueryDecodeError(TransientAPIError):
@@ -63,7 +69,16 @@ def _retry_after(response) -> float | None:
 
 class NomadClient:
     def __init__(self, api: str = CENTRAL_API, token: Optional[str] = None,
-                 attempts: int = 5, backoff_s: float = 10.0):
+                 attempts: int = 5, backoff_s: float = 10.0,
+                 rate_limit_max_wait_s: float = 300.0,
+                 rate_limit_base_s: float = 5.0, rate_limit_max_sleep_s: float = 120.0):
+        """``attempts``: tries per request for timeouts and 5xx. HTTP 429 is
+        handled apart (as dev_phd/extend_dataset/nomad_fetch.py): wait for
+        Retry-After, else rate_limit_base_s * 2^(n-1) up to
+        rate_limit_max_sleep_s, and send the SAME request again; these waits
+        do not count against ``attempts``. Once the waits of this client sum
+        up to more than ``rate_limit_max_wait_s``, RateLimitAPIError.
+        ``on_wait(seconds)`` is called before every 429 wait (heartbeats)."""
         import requests
 
         self.api = api.rstrip("/")
@@ -71,6 +86,11 @@ class NomadClient:
         if token:
             self.s.headers["Authorization"] = f"Bearer {token}"
         self.attempts, self.backoff_s = attempts, backoff_s
+        self.rate_limit_max_wait_s = rate_limit_max_wait_s
+        self.rate_limit_base_s = rate_limit_base_s
+        self.rate_limit_max_sleep_s = rate_limit_max_sleep_s
+        self.rate_limit_waited_s = 0.0           # total 429 waits of this client
+        self.on_wait = None
         self._sleep = time.sleep
         # HTTP requests sent, retries included, by API path (for timing logs)
         self.n_requests = 0
@@ -88,9 +108,11 @@ class NomadClient:
         last = ""
         last_status = None
         delay_s = 0.0
-        for attempt in range(self.attempts):
+        attempt = n_rate_limited = 0
+        while attempt < self.attempts:
             if delay_s:
                 self._sleep(delay_s)
+                delay_s = 0.0
             self.n_requests += 1
             self.n_requests_by_path[path] = self.n_requests_by_path.get(path, 0) + 1
             try:
@@ -98,17 +120,32 @@ class NomadClient:
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last = f"{type(exc).__name__}: {exc}"
                 last_status = None
-                delay_s = self.backoff_s * (attempt + 1)
+                attempt += 1
+                delay_s = self.backoff_s * attempt
+                continue
+            if r.status_code == HTTP_TOO_MANY_REQUESTS:
+                # wait and send the same request again; not an attempt
+                n_rate_limited += 1
+                wait_s = _retry_after(r)
+                if wait_s is None:
+                    wait_s = min(self.rate_limit_base_s * 2 ** (n_rate_limited - 1),
+                                 self.rate_limit_max_sleep_s)
+                if self.rate_limit_waited_s + wait_s > self.rate_limit_max_wait_s:
+                    raise RateLimitAPIError(
+                        f"POST {url}: 429 Too Many Requests; waited "
+                        f"{self.rate_limit_waited_s:.0f} s of at most "
+                        f"{self.rate_limit_max_wait_s:.0f} s, next wait {wait_s:.0f} s; "
+                        "retry later instead of reducing the archive batch")
+                self.rate_limit_waited_s += wait_s
+                if self.on_wait is not None:
+                    self.on_wait(wait_s)
+                delay_s = wait_s
                 continue
             if r.status_code in TRANSIENT_STATUS:
                 last = f"{r.status_code} {r.reason if hasattr(r, 'reason') else ''}".strip()
                 last_status = r.status_code
-                if r.status_code == HTTP_TOO_MANY_REQUESTS:
-                    delay_s = _retry_after(r)
-                    if delay_s is None:
-                        delay_s = min(self.backoff_s * 2 ** attempt, 60.0)
-                else:
-                    delay_s = self.backoff_s * (attempt + 1)
+                attempt += 1
+                delay_s = self.backoff_s * attempt
                 continue
             archive_decode_error = (
                 r.status_code == HTTP_INTERNAL_SERVER_ERROR
@@ -121,26 +158,34 @@ class NomadClient:
                 raise RuntimeError(f"POST {url} -> {r.status_code}: {r.text[:500]}")
             self._last_bytes = len(getattr(r, "content", b"") or b"")
             return r.json()
-        if last_status == HTTP_TOO_MANY_REQUESTS:
-            raise RateLimitAPIError(
-                f"POST {url}: {last} after {self.attempts} attempts; "
-                "retry later instead of reducing the archive batch")
-        raise TransientAPIError(f"POST {url}: {last} ({self.attempts} attempts)")
+        raise TransientAPIError(f"POST {url}: {last} ({self.attempts} attempts)"
+                                + (f", last status {last_status}" if last_status else ""))
 
-    def iter_index(self, query: dict, *, owner: str = "public", page_size: int = 5000
-                   ) -> Iterator[tuple[str, str]]:
+    def iter_index(self, query: dict, *, owner: str = "public",
+                   page_sizes: tuple = INDEX_PAGE_LADDER) -> Iterator[tuple[str, str]]:
         """(entry_id, material_id) of every matching entry. Search index only
-        (/entries/query): fast, no archives are read."""
+        (/entries/query): fast, no archives are read. A page that fails
+        (TransientAPIError: timeouts, 5xx) is asked again with the next
+        smaller page size of ``page_sizes``; every page starts at the
+        largest. Rate limits are not a reason to shrink (RateLimitAPIError
+        passes through)."""
         cursor, n_page = None, 0
+        required = {"include": ["entry_id", "results.material.material_id"]}
         while True:
-            pagination = {"page_size": page_size, "order_by": "entry_id", "order": "asc"}
-            if cursor:
-                pagination["page_after_value"] = cursor
-            required = {"include": ["entry_id", "results.material.material_id"]}
-            n0, t = self.n_requests, time.perf_counter()
-            page = self._post("entries/query", {
-                "owner": owner, "query": query, "pagination": pagination,
-                "required": required})
+            for i, page_size in enumerate(page_sizes):
+                pagination = {"page_size": page_size, "order_by": "entry_id",
+                              "order": "asc"}
+                if cursor:
+                    pagination["page_after_value"] = cursor
+                n0, t = self.n_requests, time.perf_counter()
+                try:
+                    page = self._post("entries/query", {
+                        "owner": owner, "query": query, "pagination": pagination,
+                        "required": required})
+                    break
+                except TransientAPIError:
+                    if i == len(page_sizes) - 1:
+                        raise
             self._report("entries/query", query, page, page_size, n_page, required,
                          time.perf_counter() - t, self.n_requests - n0)
             n_page += 1
