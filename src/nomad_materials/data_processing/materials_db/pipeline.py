@@ -100,7 +100,6 @@ def sample_index(pairs: Iterable[tuple[str, str]], max_per_material: int = 0):
 # --------------------------------------------------------------------------- #
 NOT_RETURNED = "not returned by NOMAD"
 DECODE_ERROR = "NOMAD archive query DecodeError"
-ARCHIVE_ID_UNKNOWN = "?"
 
 # files in the work directory: fetched entries (fetch_entries) and MatID
 # structures (resolve_entries). Caches written before FETCH_VERSION 2 used
@@ -253,14 +252,7 @@ def resolve_entries(fetched: dict, ids: list[str], cache: Path | None = None, *,
     from .material_ids import cell_method
 
     method = cell_method()
-    cached: dict[str, tuple] = {}
-    if cache is not None and cache.exists():
-        with open(cache) as fh:
-            for line in fh:
-                if line.strip():
-                    r = json.loads(line)
-                    if r.get("matid_method") == method:
-                        cached[r["entry_id"]] = (r.get("entry"), r.get("reason") or "")
+    cached = _matid_cache(cache, method)
     entries, failed, lines, n_matid = {}, {}, [], 0
     for e in ids:
         f = fetched.get(e)
@@ -348,7 +340,8 @@ def norm_ok(row, calc) -> bool:
 
 
 def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
-                 timer: PipelineTimer = None, force: bool = False):
+                 timer: PipelineTimer = None, force: bool = False,
+                 seconds_of: dict | None = None):
     """Make sure every representative has an MBTR row (or a recorded
     rejection) in the store; a row is reused when the representative is the
     same entry with the same structure. ``force`` ignores the store and
@@ -363,7 +356,9 @@ def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
       failed          no row: computed now and rejected/errored, or a
                       rejection cached in the store (failed_cached)
     ``timer`` times each computation (store writes and reuse are not part of
-    the per-item time); the first computation is marked as warm-up."""
+    the per-item time); the first computation is marked as warm-up.
+    ``seconds_of`` {structure_key: seconds}: rows ``calc`` only hands over
+    (computed by compute workers) are timed with their workers' seconds."""
     from .mbtr import FAILED_PREFIX
 
     warn = warn or log
@@ -384,12 +379,16 @@ def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
             if cached:
                 ok, reason = rec.kind == ROW, rec.reason
             else:
-                with timer.item("mbtr", material_id=mid, entry_id=rep.entry_id,
-                                n_atoms=len(rep.entry["symbols"]),
-                                warmup=n_new == 0) as t:
-                    res = calc.describe(rep.entry)
-                    t["nnz"] = int(res.row.nnz) if res.row is not None else 0
-                    t["ok"] = res.row is not None
+                t_start = time.perf_counter()
+                res = calc.describe(rep.entry)
+                dt = (seconds_of or {}).get(key)
+                if dt is None:
+                    dt = time.perf_counter() - t_start
+                timer.record("mbtr", dt,
+                             material_id=mid, entry_id=rep.entry_id,
+                             n_atoms=len(rep.entry["symbols"]), warmup=n_new == 0,
+                             nnz=int(res.row.nnz) if res.row is not None else 0,
+                             ok=res.row is not None)
                 n_new += 1
                 ok, reason = res.row is not None, res.reason
                 if ok and not norm_ok(res.row, calc):
@@ -485,52 +484,31 @@ def _record_query_timings(timer: PipelineTimer, ids, sample, totals, groups, cal
     return out
 
 
-def _check_material_ids(sample: dict, archive_ids: dict, cache: Path, client, timer,
-                        log) -> dict:
+def _check_material_ids(sample: dict, archive_ids: dict, timer, log) -> dict:
     """Compare each sampled entry's archive material_id with the one it was
-    queried for; for entries without one in the archive, recompute NOMAD's
-    (material_ids.py, cached in ``cache``) and compare that. One INFO line
-    per material with disagreements; counts in timer.counts["material_ids"]
-    and the returned stage fields."""
-    from .material_ids import computed_material_ids
-
+    queried for (search index). Informational: grouping is by the queried id
+    either way. One INFO line per material with disagreements; counts in
+    timer.counts["material_ids"] and the returned stage fields. Entries
+    without a material_id in their archive are only counted (NOMAD's id is
+    not recomputed)."""
     queried = {e: m for m, es in sample.items() for e in es}
-    without = sorted((e for e, a in archive_ids.items() if a is None),
-                     key=lambda e: (queried.get(e, ""), e))   # by material
-    computed = {}
-    fetch = getattr(client, "fetch_representative_systems", None)
-    if without and fetch is not None:
-        computed = computed_material_ids(fetch, without, cache, log=log)
     c = defaultdict(int)
-    per_material = defaultdict(lambda: defaultdict(list))
+    per_material = defaultdict(list)
     for e, a in archive_ids.items():
         m = queried.get(e)
         c["n_entries_checked"] += 1
-        if a == ARCHIVE_ID_UNKNOWN:
-            c["n_archive_id_unknown"] += 1
-        elif a is None:
+        if a is None:
             c["n_archive_id_missing"] += 1
-            got = computed.get(e)
-            if got is None:
-                c["n_computed_not_available"] += 1
-            elif got["computed_material_id"] is None:
-                c["n_computed_failed"] += 1
-            elif got["computed_material_id"] == m:
-                c["n_computed_agree"] += 1
-            else:
-                c["n_computed_disagree"] += 1
-                per_material[m]["computed"].append((e, got["computed_material_id"]))
         elif a == m:
             c["n_archive_agree"] += 1
         else:
             c["n_archive_disagree"] += 1
-            per_material[m]["archive"].append((e, a))
-    for m, kinds in sorted(per_material.items()):
-        for kind, pairs in kinds.items():
-            others = sorted({x for _, x in pairs})
-            log(f"material_id disagreement for {m}: {len(pairs)} of "
-                f"{len(sample.get(m, []))} sampled entries have {kind} material_id "
-                f"{', '.join(others)} (kept under {m}; e.g. entry {pairs[0][0]})")
+            per_material[m].append((e, a))
+    for m, pairs in sorted(per_material.items()):
+        others = sorted({x for _, x in pairs})
+        log(f"material_id disagreement for {m}: {len(pairs)} of "
+            f"{len(sample.get(m, []))} sampled entries have archive material_id "
+            f"{', '.join(others)} (kept under {m}; e.g. entry {pairs[0][0]})")
     c["n_materials_with_disagreement"] = len(per_material)
     timer.counts["material_ids"] = dict(c)
     return dict(c)
@@ -628,15 +606,10 @@ def fetch_materials(client, material_ids: Iterable[str], root, settings=None, *,
                  f"{d['entry_id']}: {d['material']} vs {d['conventional_cell']}"
                  for d in disagree[:3]))
 
-    # material_id checks: the index (queried) id vs the archive's, and NOMAD's
-    # id recomputed for entries whose archive has none (material_ids.py).
+    # material_id check: the index (queried) id vs the archive's.
     # Informational: grouping is by the queried id either way.
     with timer.stage("query_material_id_check") as t:
-        n0 = _n_requests(client)
-        t.update(_check_material_ids(
-            todo, fstats["archive_material_ids"], work / "material_ids.jsonl",
-            client, timer, log))
-        t["n_requests"] = _n_requests(client) - n0
+        t.update(_check_material_ids(todo, fstats["archive_material_ids"], timer, log))
 
     return {"material_ids": ids, "sample": sample, "totals": totals,
             "fingerprints": fps, "unchanged": sorted(unchanged), "todo": todo,
@@ -646,24 +619,193 @@ def fetch_materials(client, material_ids: Iterable[str], root, settings=None, *,
             "index_s": index_s}
 
 
+def _matid_cache(cache: Path | None, method: str) -> dict:
+    """{entry_id: (entry, reason)} of the MatID results cached with ``method``."""
+    cached: dict = {}
+    if cache is not None and cache.exists():
+        with open(cache) as fh:
+            for line in fh:
+                if line.strip():
+                    r = json.loads(line)
+                    if r.get("matid_method") == method:
+                        cached[r["entry_id"]] = (r.get("entry"), r.get("reason") or "")
+    return cached
+
+
+# the MBTR calculator of a compute worker process (init_compute_worker)
+_WORKER_CALC = None
+
+
+def init_compute_worker(make_calc, species):
+    """Initializer of a compute worker process: one MBTR calculator."""
+    global _WORKER_CALC
+    _WORKER_CALC = make_calc(species)
+
+
+def compute_material(task: dict, calc=None) -> dict:
+    """One changed material from its fetched entries to its record and MBTR
+    row: the structure of every entry (archive, else MatID; cached MatID
+    results in ``task["matid_cached"]``), the representative, the record
+    (with its symmetry), and the MBTR row unless the store has it
+    (``task["mbtr_cached"]``). Writes nothing; picklable in and out, so it
+    runs in a compute worker process (calc: _WORKER_CALC) or in-process.
+
+    A failing step ends the material with ``failure`` {stage, reason}."""
+    from .layout import MaterialsSettings
+    from .mbtr import FAILED_PREFIX
+    from .records import make_record, representative_from_record
+
+    calc = calc if calc is not None else _WORKER_CALC
+    m, method = task["material_id"], task["method"]
+    settings = MaterialsSettings.from_dict(task["settings"])
+    out = {"material_id": m, "matid_lines": [], "n_matid": 0, "no_structure": {},
+           "cells": {"nomad": 0, "matid": 0}, "used": [], "record": None,
+           "failure": None, "selection": None, "rep_cell": None, "mbtr": None,
+           "seconds": {}, "warnings": []}
+    entries = []
+    for e in task["entry_ids"]:
+        f = task["fetched"].get(e)
+        if f is None:
+            continue
+        if f.get("archive_structure") or not f.get("original_atoms"):
+            entry, reason = resolve_structure(f, method)
+        elif e in task["matid_cached"]:
+            entry, reason = task["matid_cached"][e]
+        else:
+            entry, reason = resolve_structure(f, method)
+            out["n_matid"] += 1
+            out["matid_lines"].append({"entry_id": e, "matid_method": method,
+                                       "entry": entry, "reason": reason})
+        if entry is None:
+            out["no_structure"][e] = reason
+            continue
+        out["cells"][cell_source(entry)] += 1
+        out["used"].append(e)
+        entries.append(dict(entry, material_id=m,
+                            archive_material_id=entry.get("material_id")))
+    if not entries:
+        return out
+    t = time.perf_counter()
+    try:
+        rep = select_representative(m, entries, min_samples=settings.min_samples)
+    except Exception as exc:  # noqa: BLE001  (one material, not the run)
+        out["failure"] = {"stage": "representative",
+                          "reason": f"{type(exc).__name__}: {exc}"}
+        return out
+    out["seconds"]["representative"] = time.perf_counter() - t
+    out["selection"] = {"selection": rep.stats["selection"],
+                        "ties_broken": rep.stats.get("n_tied", 1) > 1,
+                        "dbscan_degenerate": bool(rep.stats.get("dbscan_degenerate"))}
+    out["rep_cell"] = rep.entry.get("conventional_source")
+    t = time.perf_counter()
+    try:
+        record = make_record(rep, task["n_total"], task["fingerprint"],
+                             engine=settings.symmetry_engine, source=task["source"],
+                             built_at=task["built_at"], warn=out["warnings"].append)
+    except Exception as exc:  # noqa: BLE001
+        out["failure"] = {"stage": "record", "reason": f"{type(exc).__name__}: {exc}"}
+        return out
+    out["seconds"]["symmetry"] = time.perf_counter() - t
+    out["record"] = record
+    # the MBTR row, unless the store has it for this entry and structure
+    if calc is not None:
+        r = representative_from_record(record)
+        key = structure_key(r.entry)
+        if not _row_reusable(task.get("mbtr_cached"), r.entry_id, key, task["force"]):
+            t = time.perf_counter()
+            try:
+                res = calc.describe(r.entry)
+                out["mbtr"] = {"key": key, "row": res.row, "reason": res.reason}
+            except Exception as exc:  # noqa: BLE001
+                reason = f"{FAILED_PREFIX}: {type(exc).__name__}: {exc}"
+                out["mbtr"] = {"key": key, "row": None, "reason": reason}
+            out["seconds"]["mbtr"] = time.perf_counter() - t
+    return out
+
+
+def _row_reusable(cached: dict | None, entry_id: str, key: str, force: bool) -> bool:
+    """The feature store's row (or cached rejection) is still valid: same
+    representative entry and structure, and not a failed computation."""
+    from .mbtr import FAILED_PREFIX
+
+    return (cached is not None and not force and cached["entry_id"] == entry_id
+            and cached["fingerprint"] == key
+            and not str(cached.get("reason") or "").startswith(FAILED_PREFIX))
+
+
+def _store_cached(rec) -> dict | None:
+    """A feature-store record as compute tasks take it (picklable)."""
+    if rec is None or rec.kind not in (ROW, REJECTED):
+        return None
+    return {"entry_id": rec.entry_id, "fingerprint": rec.fingerprint,
+            "reason": rec.reason}
+
+
+def compute_mbtr(task: dict, calc=None) -> dict:
+    """The MBTR row of an unchanged material whose row is missing (its
+    representative from its stored record): in a compute worker process
+    (calc: _WORKER_CALC) or in-process."""
+    from .mbtr import FAILED_PREFIX
+
+    calc = calc if calc is not None else _WORKER_CALC
+    t = time.perf_counter()
+    try:
+        res = calc.describe(task["entry"])
+        mbtr = {"key": task["key"], "row": res.row, "reason": res.reason}
+    except Exception as exc:  # noqa: BLE001
+        mbtr = {"key": task["key"], "row": None,
+                "reason": f"{FAILED_PREFIX}: {type(exc).__name__}: {exc}"}
+    return {"material_id": task["material_id"], "mbtr": mbtr,
+            "seconds": {"mbtr": time.perf_counter() - t}}
+
+
+class _Precomputed:
+    """The calculator describe_all sees: rows computed by the compute
+    workers are returned as they are, anything else is computed here."""
+
+    def __init__(self, calc, rows: dict):
+        self.calc, self.rows = calc, rows
+        for name in ("species", "hash", "n_features", "mbtr_config", "row_sq_norm"):
+            if hasattr(calc, name):
+                setattr(self, name, getattr(calc, name))
+
+    def describe(self, entry):
+        got = self.rows.get(structure_key(entry))
+        if got is None:
+            return self.calc.describe(entry)
+
+        class _R:
+            row, reason = got["row"], got["reason"]
+        return _R()
+
+
 def compute_materials(fetched: dict, root, settings=None, *, work: Path,
                       make_calc: Callable = EntryMBTR, source: str = "", log=print,
-                      warn=None, timer: PipelineTimer = None) -> dict:
+                      warn=None, timer: PipelineTimer = None, processes: int = 0,
+                      material_timeout_s: float | None = None) -> dict:
     """Second half of step 1 (layout.py): CPU only, no network, any subset
     of materials in parallel with any other. ``fetched`` is fetch_materials'
     result, ``work`` the same directory (the fetched entries).
 
-    Per entry its structure (nomad_data.resolve_structure: archive, else
-    MatID); per material the representative and its symmetry -> a record in
-    ``root``'s records store; the representative's MBTR -> a row in the
-    feature store. Unchanged materials only get their n_entries updated, and
-    an MBTR if the feature store has none.
+    Every changed material is one task (compute_material: entry structures,
+    representative, record with symmetry, MBTR row). ``processes`` > 0 runs
+    the tasks in that many worker processes (process_pool.TimeoutPool): on
+    their main thread, beside the GIL, and a material that takes longer
+    than ``material_timeout_s`` is stopped (its worker killed) and listed as
+    a failure (stage compute) while the others go on. 0: in this process,
+    without timeout. This process then writes everything: MatID cache,
+    records, MBTR rows (describe_all, with the workers' rows). Unchanged
+    materials only get their n_entries updated, and an MBTR if the feature
+    store has none.
 
     A material or entry that fails does not fail the run: it is listed in
     the report's ``failures`` ({material_id, entry_id, stage, reason}).
     Returns the report (counts, problems, failures, ``descriptor_hash``)."""
+    import dataclasses
+
     from .jsonstore import new_generation, new_tag
-    from .records import make_record, representative_from_record
+    from .material_ids import cell_method
+    from .records import representative_from_record
 
     root, settings, timer = _prepare(root, settings, warn, timer)
     warn = warn or log
@@ -680,27 +822,127 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
         failures.append({"material_id": material_id or material_of.get(entry_id),
                          "entry_id": entry_id, "stage": stage, "reason": str(reason)})
 
-    # 3. structure per entry: archive, else MatID
-    with timer.stage("structures", n_entries=len(entry_ids)) as t:
-        sstats: dict = {}
-        entries, no_structure = resolve_entries(
-            read_fetched(work / FETCHED, entry_ids), entry_ids, work / STRUCTURES,
-            log=log, stats=sstats)
-        timer.counts["cells"] = dict(sstats["cells"],
-                                     n_matid_computed_now=sstats["n_matid_computed"])
-        t.update(n_matid_computed=sstats["n_matid_computed"])
+    # the MBTR calculator here (store layout, and rows the workers did not
+    # compute); the workers build their own
+    with timer.stage("mbtr_setup") as t:      # dscribe import + descriptor setup
+        species = resolve_species(settings.species, {})
+        calc = make_calc(species)
+        store = root.features(calc)
+        t.update(n_species=len(calc.species), n_features=calc.n_features)
+
+    # 3.-5. one task per changed material
+    method = cell_method()
+    built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    store_state = {} if settings.force_recompute else store.state()
+    with timer.stage("materials", n_materials=len(todo), processes=processes) as t:
+        fetched_entries = read_fetched(work / FETCHED, entry_ids)
+        matid_cached = _matid_cache(work / STRUCTURES, method)
+        tasks = []
+        for m in sorted(todo):
+            es = sorted(todo[m])
+            c = store_state.get(m)
+            tasks.append({
+                "material_id": m, "entry_ids": es,
+                "fetched": {e: fetched_entries[e] for e in es if e in fetched_entries},
+                "matid_cached": {e: matid_cached[e] for e in es if e in matid_cached},
+                "method": method, "settings": dataclasses.asdict(settings),
+                "n_total": totals.get(m, 0), "fingerprint": fps[m], "source": source,
+                "built_at": built_at, "force": settings.force_recompute,
+                "mbtr_cached": _store_cached(c)})
+        # unchanged materials whose MBTR row is missing: their row is
+        # computed in the workers too (from the stored record)
+        stored = root.records.get_many(unchanged)
+        mbtr_tasks = []
+        for m in sorted(set(stored) & unchanged):
+            r = representative_from_record(stored[m])
+            key = structure_key(r.entry)
+            if not _row_reusable(_store_cached(store_state.get(m)), r.entry_id, key,
+                                 settings.force_recompute):
+                mbtr_tasks.append({"material_id": m, "entry": r.entry, "key": key})
+        results: dict = {}
+        unchanged_rows: dict = {}             # material_id -> compute_mbtr result
+        not_computed: set = set()             # unchanged materials that timed out
+        if processes > 0 and (tasks or mbtr_tasks):
+            from .process_pool import TimeoutPool
+
+            with TimeoutPool(processes, initializer=init_compute_worker,
+                             initargs=(make_calc, species),
+                             timeout_s=material_timeout_s) as pool:
+                for res in pool.run(compute_material, tasks):
+                    m = res.task["material_id"]
+                    if res.ok:
+                        results[m] = res.value
+                    else:
+                        fail("compute", res.error, material_id=m)
+                        timer.count_warning("compute: " + res.error.split(" ")[0])
+                        warn(f"material {m} not computed: {res.error}")
+                for res in pool.run(compute_mbtr, mbtr_tasks):
+                    m = res.task["material_id"]
+                    if res.ok:
+                        unchanged_rows[m] = res.value
+                    else:
+                        not_computed.add(m)
+                        fail("compute", res.error, material_id=m)
+                        timer.count_warning("compute: " + res.error.split(" ")[0])
+                        warn(f"MBTR of {m} not computed: {res.error}")
+                t["n_workers_replaced"] = pool.n_replaced
+        else:
+            for task in tasks:
+                results[task["material_id"]] = compute_material(task, calc)
+            for task in mbtr_tasks:
+                unchanged_rows[task["material_id"]] = compute_mbtr(task, calc)
+        t["n_failed"] = len(tasks) - len(results) + len(not_computed)
+        t["n_unchanged_mbtr"] = len(mbtr_tasks)
+
+    # what the tasks found, in material order
+    lines, sel = [], defaultdict(int)
+    cells = {"nomad": 0, "matid": 0, "failed": 0}
+    n_matid, used, no_structure, new_records, mbtr_rows = 0, {}, {}, {}, {}
+    seconds = defaultdict(float)
+    for i, m in enumerate(sorted(results)):
+        r = results[m]
+        lines += r["matid_lines"]
+        n_matid += r["n_matid"]
+        for k in ("nomad", "matid"):
+            cells[k] += r["cells"][k]
+        cells["failed"] += len(r["no_structure"])
+        no_structure.update(r["no_structure"])
+        used[m] = r["used"]
+        for w in r["warnings"]:
+            warn(w)
+        for stage, s in r["seconds"].items():
+            seconds[stage] += s
+            if stage != "mbtr":
+                timer.record(stage, s, material_id=m, warmup=i == 0,
+                             **({"n_structures": len(r["used"])}
+                                if stage == "representative" else {}))
+        if r["selection"]:
+            sel[r["selection"]["selection"]] += 1
+            sel["ties_broken"] += r["selection"]["ties_broken"]
+            sel["dbscan_degenerate"] += r["selection"]["dbscan_degenerate"]
+            sel["rep_cell_" + str(r["rep_cell"])] += 1
+        if r["failure"]:
+            fail(r["failure"]["stage"], r["failure"]["reason"], material_id=m)
+        if r["record"] is not None:
+            new_records[m] = r["record"]
+        if r["mbtr"] is not None:
+            mbtr_rows[r["mbtr"]["key"]] = dict(r["mbtr"],
+                                               seconds=r["seconds"].get("mbtr"))
+    for r in unchanged_rows.values():
+        mbtr_rows[r["mbtr"]["key"]] = dict(r["mbtr"], seconds=r["seconds"]["mbtr"])
+    if lines:
+        with open(work / STRUCTURES, "a") as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+    if n_matid:
+        log(f"MatID structures: {n_matid} computed for entries whose topology has "
+            "no conventional cell with atoms and Wyckoff sets")
+    timer.counts["cells"] = dict(cells, n_matid_computed_now=n_matid)
+    timer.counts["representative"] = dict(sel)
+    # CPU time of the representative selections, summed over the workers
+    timer.stages["representative"] = seconds["representative"]
 
     with timer.stage("group_entries"):
-        # by the material_id the entry was QUERIED for (search index). The
-        # archive can disagree (stale index); its id is kept per entry as
-        # archive_material_id, see _check_material_ids
-        groups = defaultdict(list)
-        for m, es in todo.items():
-            for e in es:
-                r = entries.get(e)
-                if r is not None:
-                    groups[m].append(dict(r, material_id=m,
-                                          archive_material_id=r.get("material_id")))
+        groups = {m: es for m, es in used.items() if es}
         not_used = {**fetched["not_fetched"], **no_structure}
         for e, reason in sorted(fetched["not_fetched"].items()):
             fail("fetch", reason, entry_id=e)
@@ -726,38 +968,7 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
             timer, ids, todo, totals, groups,
             [(c[0], c[1], c[2], c[3]) for c in fetched["calls"]], fetched["index_s"]))
 
-    # 4. representative + symmetry -> record, per material
-    built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    reps = {}
-    with timer.stage("representative", n_materials=len(groups)):
-        sel = defaultdict(int)
-        for i, (m, es) in enumerate(sorted(groups.items())):
-            try:
-                # first call imports scipy/sklearn: kept out of the statistics
-                with timer.item("representative", material_id=m,
-                                n_structures=len(es), warmup=i == 0):
-                    reps[m] = select_representative(m, es,
-                                                    min_samples=settings.min_samples)
-            except Exception as exc:  # noqa: BLE001  (one material, not the run)
-                fail("representative", f"{type(exc).__name__}: {exc}", material_id=m)
-                continue
-            r = reps[m]
-            sel[r.stats["selection"]] += 1
-            sel["ties_broken"] += r.stats.get("n_tied", 1) > 1
-            sel["dbscan_degenerate"] += bool(r.stats.get("dbscan_degenerate"))
-            sel["rep_cell_" + str(r.entry.get("conventional_source"))] += 1
-        timer.counts["representative"] = dict(sel)
-    stored = root.records.get_many(unchanged)
-    with timer.stage("records", n_materials=len(reps)) as t:
-        new_records = {}
-        for i, (m, rep) in enumerate(sorted(reps.items())):
-            try:
-                with timer.item("symmetry", material_id=m, warmup=i == 0):
-                    new_records[m] = make_record(
-                        rep, totals.get(m, 0), fps[m], engine=settings.symmetry_engine,
-                        source=source, built_at=built_at, warn=warn)
-            except Exception as exc:  # noqa: BLE001  (one material, not the run)
-                fail("record", f"{type(exc).__name__}: {exc}", material_id=m)
+    with timer.stage("records", n_materials=len(new_records)) as t:
         # unchanged materials: only n_entries can have changed
         n_updated = 0
         for m in sorted(set(stored) & unchanged):
@@ -768,13 +979,14 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
                 n_updated += 1
         root.records.put_many((new_records[m] for m in sorted(new_records)),
                               generation=new_generation(), tag=new_tag())
-        t.update(n_written=len(new_records), n_n_entries_updated=n_updated)
+        t.update(n_written=len(new_records), n_n_entries_updated=n_updated,
+                 symmetry_cpu_s=round(seconds["symmetry"], 3))
 
     all_records = {**{m: stored[m] for m in set(stored) & unchanged}, **new_records}
     no_usable = sorted(set(ids) - set(all_records))
     for m in no_usable:
         if m not in {f["material_id"] for f in failures
-                     if f["stage"] in ("representative", "record")}:
+                     if f["stage"] in ("representative", "record", "compute")}:
             fail("material", "no entries in the index" if m not in sample
                  else "no usable entries", material_id=m)
     report = {"n_material_ids": len(ids), "n_materials": len(all_records),
@@ -793,17 +1005,18 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
     if not all_records:
         return report
 
-    # 5. mbtr of every representative (unchanged ones only if missing)
-    with timer.stage("mbtr_setup") as t:      # dscribe import + descriptor setup
-        calc = make_calc(resolve_species(settings.species, {}))
-        store = root.features(calc)
-        t.update(n_species=len(calc.species), n_features=calc.n_features)
-    all_reps = {m: representative_from_record(r) for m, r in all_records.items()}
+    # MBTR rows into the store: the workers' rows, the rest computed here
+    # (unchanged materials whose row is missing)
+    # all rows come from the workers; a material whose computation timed out
+    # is left out (listed as a compute failure, retried in the next run)
+    all_reps = {m: representative_from_record(r) for m, r in all_records.items()
+                if m not in not_computed}
     with timer.stage("mbtr", n_representatives=len(all_reps)) as t:
         n_items = len(timer.items["mbtr"])
-        with_vec, rejected, n_new = describe_all(all_reps, calc, store, log=log,
-                                                 warn=warn, timer=timer,
-                                                 force=settings.force_recompute)
+        with_vec, rejected, n_new = describe_all(
+            all_reps, _Precomputed(calc, mbtr_rows), store, log=log, warn=warn,
+            timer=timer, force=settings.force_recompute,
+            seconds_of={k: v["seconds"] for k, v in mbtr_rows.items()})
         t.update(timer.counts["mbtr"],
                  compute_s=sum(r["duration_s"] for r in timer.items["mbtr"][n_items:]))
     for m, reason in sorted(rejected.items()):
@@ -819,7 +1032,9 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
 def process_materials(client, material_ids: Iterable[str], root, settings=None, *,
                       work: Path | None = None, make_calc: Callable = EntryMBTR,
                       source: str = "", log=print, warn=None,
-                      timer: PipelineTimer = None, min_interval_s: float = 0.0) -> dict:
+                      timer: PipelineTimer = None, min_interval_s: float = 0.0,
+                      processes: int = 0, material_timeout_s: float | None = None
+                      ) -> dict:
     """Step 1 of 3 (see layout.py): fetch_materials + compute_materials, per
     material, independent of all other materials, so any subset can run in
     parallel with any other.
@@ -836,13 +1051,15 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
             return process_materials(client, material_ids, root, settings,
                                      work=Path(tmp), make_calc=make_calc,
                                      source=source, log=log, warn=warn, timer=timer,
-                                     min_interval_s=min_interval_s)
+                                     min_interval_s=min_interval_s, processes=processes,
+                                     material_timeout_s=material_timeout_s)
     root, settings, timer = _prepare(root, settings, warn, timer)
     fetched = fetch_materials(client, material_ids, root, settings, work=work,
                               log=log, warn=warn, timer=timer,
                               min_interval_s=min_interval_s)
     return compute_materials(fetched, root, settings, work=work, make_calc=make_calc,
-                             source=source, log=log, warn=warn, timer=timer)
+                             source=source, log=log, warn=warn, timer=timer,
+                             processes=processes, material_timeout_s=material_timeout_s)
 
 
 def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict = None,

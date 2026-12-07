@@ -125,3 +125,46 @@ class FakeCalc:
         class R:
             row, reason = sp.csr_matrix(x[None, :]), None
         return R()
+
+
+class HangingCalc(FakeCalc):
+    """FakeCalc that never finishes for representatives of material R
+    (entries r1, r2): a pathological structure."""
+
+    def describe(self, entry):
+        if str(entry.get("entry_id", "")).startswith("r"):
+            import time
+            time.sleep(3600)
+        return super().describe(entry)
+
+
+def pool_task(task):
+    """process_pool tests: ('ok', x) -> x * 2; ('sleep', s); ('die',);
+    ('raise',); ('main',) -> runs on the main thread?"""
+    import os
+    import time
+
+    kind = task[0]
+    if kind == "main":
+        import threading
+        return threading.current_thread() is threading.main_thread()
+    if kind == "sleep":
+        time.sleep(task[1])
+        return "slept"
+    if kind == "die":
+        os._exit(3)
+    if kind == "raise":
+        raise ValueError("bad task")
+    return task[1] * 2
+
+
+class ChildOnlyCalc(HangingCalc):
+    """HangingCalc that refuses to compute in the process whose pid is in
+    MBTR_PARENT_PID: proves the MBTR rows come from the compute workers."""
+
+    def describe(self, entry):
+        import os
+
+        if os.environ.get("MBTR_PARENT_PID") == str(os.getpid()):
+            raise AssertionError("MBTR computed in the parent process")
+        return super().describe(entry)

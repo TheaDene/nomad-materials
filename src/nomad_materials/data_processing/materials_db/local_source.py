@@ -18,8 +18,8 @@ The folder is written by download.py (the only code that uses the network):
 Format version 1 (archives/<material_id>.jsonl, one file per material) is
 converted by download.py on its next run.
 
-Archives hold only the quantities the pipeline reads (DOWNLOAD_REQUIRED, the
-union of the request templates), nested under their full archive paths
+Archives hold only the quantities the pipeline reads (DOWNLOAD_REQUIRED =
+ARCHIVE_REQUIRED; older folders a superset of it), nested under their full archive paths
 exactly as the API returns them for a ``required`` query. ``prune`` cuts a
 stored archive down to one template the same way (a reference with a
 sub-template is resolved as the API does: target placed at its path), so
@@ -48,7 +48,6 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from .material_ids import REPR_SYSTEM_REQUIRED
 from .nomad_data import ARCHIVE_REQUIRED
 
 MATERIAL_ID_KEY = "results.material.material_id"
@@ -72,9 +71,6 @@ class MaterialsDataSource(Protocol):
     def fetch_archives(self, entry_ids: list[str]) -> list[dict]:
         """ARCHIVE_REQUIRED hits."""
 
-    def fetch_representative_systems(self, entry_ids: list[str]) -> list[dict]:
-        """REPR_SYSTEM_REQUIRED hits."""
-
 
 # --------------------------------------------------------------------------- #
 # request templates
@@ -85,32 +81,6 @@ def _split(key: str) -> tuple[str, int | None]:
         name, index = key[:-1].split("[", 1)
         return name, int(index)
     return key, None
-
-
-def all_items(template: dict) -> dict:
-    """``template`` with every 'name[i]' key widened to 'name' (all items),
-    so that templates asking for different items of one list can be merged
-    and stored data serves each of them."""
-    out: dict = {}
-    for k, spec in template.items():
-        name, _ = _split(k)
-        v = all_items(spec) if isinstance(spec, dict) else spec
-        out[name] = merge_required(out[name], v) if name in out else v
-    return out
-
-
-def merge_required(*templates: dict) -> dict:
-    """Union of ``required`` templates; '*' wins over a sub-template."""
-    out: dict = {}
-    for t in templates:
-        for k, v in t.items():
-            if v == "*" or out.get(k) == "*":
-                out[k] = "*"
-            elif isinstance(out.get(k), dict):
-                out[k] = merge_required(out[k], v)
-            else:
-                out[k] = copy.deepcopy(v)
-    return out
 
 
 def _is_reference(value) -> bool:
@@ -195,11 +165,13 @@ def _prune(archive: dict, required: dict, refs: list) -> dict:
     return out
 
 
-# Everything the pipeline reads, in one template: what download.py fetches.
-# ARCHIVE_REQUIRED reads results.material (topology, symmetry) and
-# run[0].system[-1]; REPR_SYSTEM_REQUIRED all systems of run[0] (material_id
-# check): stored as all systems of all runs, so both are served exactly.
-DOWNLOAD_REQUIRED = all_items(merge_required(ARCHIVE_REQUIRED, REPR_SYSTEM_REQUIRED))
+# What download.py fetches and stores: exactly what the pipeline reads
+# (one archive read per entry). The API returns run[0].system[-1] as a
+# one-item list, which ARCHIVE_REQUIRED reads back the same. Folders
+# downloaded with a larger template (until 2026-12-07: all systems of all
+# runs, for the former material-id recomputation) are a superset and are
+# read the same way.
+DOWNLOAD_REQUIRED = copy.deepcopy(ARCHIVE_REQUIRED)
 
 
 # --------------------------------------------------------------------------- #
@@ -317,9 +289,6 @@ class LocalArchiveSource:
 
     def fetch_archives(self, entry_ids, *, required: dict | None = None, **_):
         return self._fetch(entry_ids, required or ARCHIVE_REQUIRED)
-
-    def fetch_representative_systems(self, entry_ids, **_):
-        return self._fetch(entry_ids, REPR_SYSTEM_REQUIRED)
 
     # -- provenance ----------------------------------------------------------- #
     @property

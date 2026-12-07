@@ -13,14 +13,12 @@ plain functions: fake NOMAD client (nomad_fakes), fake MBTR, fake uploads.
 
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
 
 pytest.importorskip('temporalio')
 pytest.importorskip('nomad')
 pytest.importorskip('matid')
-from nomad_fakes import FakeCalc, FakeClient  # noqa: E402
 from temporalio.exceptions import ApplicationError  # noqa: E402
 
 from nomad_materials.actions.materials import activities as A  # noqa: E402
@@ -40,74 +38,11 @@ from nomad_materials.actions.materials.run_state import (  # noqa: E402
     RunDir,
     upload_id_of,
 )
-from nomad_materials.actions.materials.uploads import UploadState  # noqa: E402
-from nomad_materials.data_processing.materials_db import mbtr as M  # noqa: E402
+
+pytestmark = pytest.mark.slow  # worker processes / Temporal test server
 
 RUN = 'run-1'
 IDS = ['Q', 'R']  # nomad_fakes: Q from the archive, R from MatID
-
-
-class FakeUploads:
-    """Upload backend: processing finishes after ``polls`` status calls."""
-
-    def __init__(self, polls=0):
-        self.uploads, self.created, self.processed, self.polls = {}, [], [], polls
-
-    def state(self, upload_id):
-        u = self.uploads.get(upload_id)
-        if u is None:
-            return UploadState(exists=False)
-        if u['processing'] and u['polls'] <= 0:
-            u.update(processing=False, status='SUCCESS')
-        u['polls'] -= 1
-        return UploadState(
-            exists=True,
-            processing=u['processing'],
-            status=u['status'],
-            n_entries=u['n'],
-            n_processed=0 if u['processing'] else u['n'],
-        )
-
-    def create(self, upload_id, user_id, name):
-        self.created.append(upload_id)
-        self.uploads[upload_id] = {
-            'user': user_id,
-            'processing': False,
-            'status': 'READY',
-            'n': 0,
-            'polls': 0,
-        }
-
-    def add_and_process(self, upload_id, directory):
-        self.processed.append(upload_id)
-        n = len(list(Path(directory).glob('*/*.archive.json')))
-        self.uploads[upload_id].update(
-            processing=True, status='PENDING', n=n, polls=self.polls
-        )
-
-
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    from nomad_materials.actions.materials import MaterialsActionEntryPoint
-
-    def setup(root, polls=0, **options):
-        ep = MaterialsActionEntryPoint(
-            name='MaterialsAction',
-            k=1,
-            chunk_size=1,
-            cache_dir=str(root / 'stores'),
-            **options,
-        )
-        uploads = FakeUploads(polls)
-        monkeypatch.setattr(A, 'load_options', lambda: ep)
-        monkeypatch.setattr(A, 'materials_dir', lambda: root / 'materials')
-        monkeypatch.setattr(A, 'make_client', lambda ro, cfg, ep: FakeClient())
-        monkeypatch.setattr(A, 'MAKE_CALC', FakeCalc)
-        monkeypatch.setattr(A, 'UPLOADS', uploads)
-        return uploads
-
-    monkeypatch.setattr(M, 'dscribe_version', lambda: 'test')
-    return setup
 
 
 def start(ids=IDS, user='u1', **kw):
@@ -479,3 +414,65 @@ def test_activities_run_in_a_temporal_activity_context(env, tmp_path):
             ),
         )
     assert e.value.non_retryable and e.value.type == 'RunConfigError'
+
+
+def test_a_hanging_material_times_out_and_the_chunk_completes(
+    env, tmp_path, monkeypatch
+):
+    """Q and R in one chunk; R's computation never ends. Its worker process
+    is killed after material_timeout_s, R is a failure (stage compute), Q is
+    computed and gets its entry."""
+    import time
+
+    from nomad_fakes import HangingCalc
+
+    env(tmp_path, chunk_size=2, compute_processes=1, material_timeout_s=3)
+    monkeypatch.setattr(A, 'MAKE_CALC', HangingCalc)
+    t0 = time.monotonic()
+    out = start()
+    assert out.n_chunks == 1
+    materials_phase(1)
+    assert time.monotonic() - t0 < 60
+    done = json.loads(run_dir(tmp_path).compute_done(0).read_text())
+    assert done['with_record'] == ['Q'] and done['n_materials'] == 1
+    result = rest(1)
+    failures = [
+        json.loads(x) for x in run_dir(tmp_path).all_failures.read_text().splitlines()
+    ]
+    assert {(f['material_id'], f['stage'], f['reason']) for f in failures} == {
+        ('R', 'compute', 'timeout after 3 s')
+    }
+    assert result.n_entries == 1 and result.n_failures == 1
+    assert sorted(archives(tmp_path)) == ['chunk-00000/Q.archive.json']
+
+
+def test_compute_runs_in_worker_processes(env, tmp_path):
+    """The default (compute_processes=1) uses the pool too: MatID (material
+    R) runs there, on the main thread of the worker."""
+    env(tmp_path, chunk_size=2)
+    out = start()
+    materials_phase(out.n_chunks)
+    done = json.loads(run_dir(tmp_path).compute_done(0).read_text())
+    assert done['with_record'] == ['Q', 'R'] and done['n_failures'] == 0
+
+
+def test_entries_nomad_failed_to_process_are_failures(env, tmp_path):
+    """The upload is processed, but one entry fails (e.g. normalize rejects
+    it): finalize_run lists it (stage processing) and counts it."""
+    uploads = env(tmp_path)
+    uploads.failing = {'chunk-00001/R.archive.json'}
+    out = run_all(tmp_path)
+    assert out.n_entries == 2 and out.n_failed_entries == 1 and out.n_failures == 1
+    rd = run_dir(tmp_path)
+    failures = [json.loads(x) for x in rd.all_failures.read_text().splitlines()]
+    assert failures == [
+        {
+            'material_id': 'R',
+            'entry_id': 'E-chunk-00001/R.archive.json',
+            'stage': 'processing',
+            'reason': 'MaterialsEntry.normalize: no formula',
+        }
+    ]
+    result = json.loads(rd.result_file.read_text())
+    assert result['output']['n_failed_entries'] == 1
+    assert result['processing']['n_failed_entries'] == 1

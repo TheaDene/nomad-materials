@@ -44,6 +44,7 @@ from nomad_materials.actions.materials.models import (
     MaterialsWorkflowOutput,
     PrepareRunInput,
     PrepareRunOutput,
+    ScheduleOptions,
     StartProcessingInput,
 )
 from nomad_materials.actions.materials.run_state import (
@@ -219,7 +220,7 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
         log.info("resuming materials run", run_id=run.run_id, phase=phase,
                  next_chunk=next_chunk, n_chunks=cfg["n_chunks"])
         return PrepareRunOutput(n_chunks=cfg["n_chunks"], resumed=True, phase=phase,
-                                next_chunk=next_chunk)
+                                next_chunk=next_chunk, schedule=_schedule(ep))
     if not inp.material_ids:
         raise RunConfigError(f"there is no run {run.run_id} to resume")
 
@@ -247,7 +248,14 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
     log.info("materials run prepared", run_id=run.run_id, n_material_ids=len(ids),
              n_chunks=len(chunks), n_pruned_lists=len(stale))
     _timed(run, "prepare_run", None, timer, t0)
-    return PrepareRunOutput(n_chunks=len(chunks), phase="materials", next_chunk=0)
+    return PrepareRunOutput(n_chunks=len(chunks), phase="materials", next_chunk=0,
+                            schedule=_schedule(ep))
+
+
+def _schedule(ep) -> ScheduleOptions:
+    """The entry point's scheduling options, for the workflow (current
+    values: a resumed run may use other ones, they are not in the hash)."""
+    return ScheduleOptions(**{k: getattr(ep, k) for k in ScheduleOptions.model_fields})
 
 
 def fetch_chunk(data: FetchChunkInput, ep) -> ChunkOutput:
@@ -278,7 +286,10 @@ def fetch_chunk(data: FetchChunkInput, ep) -> ChunkOutput:
 
 
 def compute_chunk(data: ComputeChunkInput, ep) -> ChunkOutput:
-    """Compute half of step 1 for one chunk (CPU only)."""
+    """Compute half of step 1 for one chunk (CPU only): its materials run in
+    ``compute_processes`` worker processes, each at most
+    ``material_timeout_s``; this thread only waits on them (heartbeats come
+    from the background thread)."""
     from nomad_materials.data_processing.materials_db import pipeline
 
     run, log, timer, t0 = _context(data.run_id, ep)
@@ -293,7 +304,8 @@ def compute_chunk(data: ComputeChunkInput, ep) -> ChunkOutput:
     settings = _run_options(ep).settings(run.config()["run"])
     report = pipeline.compute_materials(
         fetched, _stores(ep), settings, work=run.fetch_dir(i), make_calc=_make_calc(),
-        source=fetched["source"], log=log.info, warn=log.warning, timer=timer)
+        source=fetched["source"], log=log.info, warn=log.warning, timer=timer,
+        processes=ep.compute_processes, material_timeout_s=ep.material_timeout_s)
     write_jsonl(run.failures_file("compute", i), report["failures"])
     no_record = set(report["no_usable_entries"])
     write_json(run.compute_done(i), {
@@ -424,10 +436,13 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
     out = run.archives_chunk(i)
     shutil.rmtree(out, ignore_errors=True)       # a retry writes the same set
     write_archives({m: archives[m] for m in result["built"]}, out)
+    # materials without a record are in the compute failures already; only
+    # one that compute gave a record and that is gone now is new here
+    had_record = set((read_json(run.compute_done(i)) or {}).get("with_record") or ())
     write_jsonl(run.failures_file("entries", i), [
         {"material_id": m, "entry_id": None, "stage": "entries",
-         "reason": "no record (see the compute failures)"}
-        for m in result["no_record"]])
+         "reason": "record missing in the store"}
+        for m in result["no_record"] if m in had_record])
     write_json(run.entries_done(i), {"built": result["built"],
                                      "no_record": result["no_record"]})
     _timed(run, "build_entries_chunk", i, timer, t0)
@@ -499,10 +514,20 @@ def get_processing_status(data: GetProcessingStatusInput, ep
 
 
 def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
-    """Merge the failures, sum up, write result.json, log the summary."""
+    """Merge the failures (with the entries NOMAD failed to process), sum
+    up, write result.json, log the summary."""
     run, log, _, _ = _context(data.run_id, ep)
     if run.result_file.exists():
         return MaterialsWorkflowOutput(**read_json(run.result_file)["output"])
+    proc = read_json(run.processing_file) or {}
+    failed_entries = []
+    if proc.get("finished") and proc.get("n_failed_entries"):
+        failed_entries = _uploads().failed_entries(run.upload_id())
+        write_jsonl(run.failures_file("processing"), [
+            {"material_id": Path(e["mainfile"]).name.removesuffix(".archive.json"),
+             "entry_id": e["entry_id"], "stage": "processing",
+             "reason": "; ".join(e["errors"]) or "processing failed"}
+            for e in failed_entries])
     failures = []
     for path in sorted((run.path / "failures").glob("*.jsonl")):
         failures += [json.loads(line) for line in path.read_text().splitlines()
@@ -513,7 +538,6 @@ def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
     n = run.n_chunks
     computed = [read_json(run.compute_done(i)) or {} for i in range(n)]
     built = [read_json(run.entries_done(i)) or {} for i in range(n)]
-    proc = read_json(run.processing_file) or {}
     timing: dict = {}
     for path in sorted((run.path / "timing").glob("*.json")):
         name = path.stem.rsplit("-", 1)[0] if path.stem[-1].isdigit() else path.stem
@@ -524,6 +548,7 @@ def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
         n_materials=sum(c.get("n_materials", 0) for c in computed),
         n_entries=int(proc.get("n_entries") or sum(len(b.get("built", []))
                                                   for b in built)),
+        n_failed_entries=len(failed_entries),
         n_failures=len(failures), failures_file=str(run.all_failures))
     write_json(run.result_file, {
         "output": output.model_dump(), "activity_seconds": timing,

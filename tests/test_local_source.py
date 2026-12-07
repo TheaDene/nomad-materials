@@ -41,18 +41,20 @@ from nomad_materials.data_processing.materials_db.local_source import (  # noqa:
     archive_store,
     prune,
 )
-from nomad_materials.data_processing.materials_db.material_ids import (  # noqa: E402
-    REPR_SYSTEM_REQUIRED,
-)
 from nomad_materials.data_processing.materials_db.nomad_api import (  # noqa: E402
     NomadClient,
 )
 from nomad_materials.data_processing.materials_db.nomad_data import (  # noqa: E402
     ARCHIVE_REQUIRED,
+    ATOMS_REQUIRED,
 )
 
-TEMPLATES = {"fetch_archives": ARCHIVE_REQUIRED,
-             "fetch_representative_systems": REPR_SYSTEM_REQUIRED}
+TEMPLATES = {"fetch_archives": ARCHIVE_REQUIRED}
+# the download template until 2026-12-07: ARCHIVE_REQUIRED plus all systems of
+# all runs (for the former material-id recomputation)
+OLD_DOWNLOAD_REQUIRED = {
+    **{k: v for k, v in ARCHIVE_REQUIRED.items() if k != "run[0]"},
+    "run": {"system": {"is_representative": "*", "atoms": ATOMS_REQUIRED}}}
 
 
 
@@ -105,9 +107,6 @@ class FakeAPI:
             h["archive"]["m_ref_archives"] = {}           # as the API adds it
         return hits
 
-    def fetch_representative_systems(self, ids, **_):
-        return self.fetch_archives(ids, required=REPR_SYSTEM_REQUIRED)
-
 
 def _download(tmp_path, mids=("Q", "R"), max_per_material=5, client=None, **kw):
     client = client or FakeAPI()
@@ -134,9 +133,6 @@ def test_prune_keeps_the_archive_paths_and_only_what_is_asked():
     (run0,) = got["run"]
     assert run0 == {"system": [{"is_representative": True, "atoms": atoms_dict(
         bulk("Si", "diamond", a=5.47))}]}                  # no velocities
-    # the representative systems of run[0] (material_id check)
-    repr_run = prune(a, REPR_SYSTEM_REQUIRED)["run"]
-    assert len(repr_run) == 1 and repr_run[0]["system"][0]["is_representative"]
 
 
 def test_resolved_reference_is_placed_like_the_api_does():
@@ -396,3 +392,43 @@ def test_the_download_sorts_the_archives_by_material_and_readers_keep_few_shards
     got = src.fetch_archives(["q1", "q2", "r1", "r2"])
     assert [h["entry_id"] for h in got] == ["q1", "q2", "r1", "r2"]
     assert len(src._shards) == 2 and src.n_shard_reads == 4
+
+
+def test_download_stores_one_system_per_entry(tmp_path):
+    """DOWNLOAD_REQUIRED = ARCHIVE_REQUIRED: only run[0].system[-1] is
+    stored, not every system of every run."""
+    from nomad_materials.data_processing.materials_db.local_source import (
+        DOWNLOAD_REQUIRED,
+    )
+
+    assert DOWNLOAD_REQUIRED == ARCHIVE_REQUIRED
+    _download(tmp_path, mids=["Q"])
+    stored = archive_store(tmp_path / "data").latest()["q1"]["archive"]
+    assert len(stored["run"]) == 1 and len(stored["run"][0]["system"]) == 1
+
+
+def test_folder_downloaded_with_the_larger_template_is_read_the_same(tmp_path):
+    """A folder written with the old, larger template (all systems of all
+    runs) is a superset: it answers ARCHIVE_REQUIRED like the API."""
+    api = FakeAPI()
+    data = tmp_path / "old"
+    store = archive_store(data)
+    entries = [e for es in MATERIALS.values() for e in es]
+    store.put_many(({"entry_id": e, "material_id": material_of(e),
+                     "archive": prune(full_archive(e), OLD_DOWNLOAD_REQUIRED)}
+                    for e in entries), generation=1, tag="old")
+    (data / "index.jsonl").write_text("".join(
+        json.dumps({"entry_id": e, "material_id": material_of(e)}) + "\n"
+        for e in entries))
+    (data / "manifest.json").write_text(json.dumps({
+        "format_version": 2, "query": {}, "max_per_material": 5,
+        "required": OLD_DOWNLOAD_REQUIRED, "material_ids": sorted(MATERIALS),
+        "api": "https://fake/api"}))
+    stored = store.latest()["q1"]["archive"]
+    assert len(stored["run"]) == 2                     # every run was stored
+    local = LocalArchiveSource(data)
+    want = api.fetch_archives(entries)
+    for h in want:
+        h["archive"].pop("m_ref_archives")
+    assert local.fetch_archives(entries) == want
+

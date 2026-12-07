@@ -101,6 +101,7 @@ class MaterialsWorkflowOutput(BaseModel):
     upload_id: str | None = None
     n_materials: int = 0
     n_entries: int = 0
+    n_failed_entries: int = 0      # processed by NOMAD with an error
     n_failures: int = 0
     failures_file: str | None = None
 
@@ -161,14 +162,30 @@ class CreateUploadOutput(BaseModel):
     created: bool = False          # False: it existed already (retry, resume)
 
 
+class ScheduleOptions(BaseModel):
+    """How the workflow schedules the activities: the entry point's options,
+    passed by prepare_run (the workflow cannot read NOMAD's config; an
+    activity result is recorded in the history, so it stays deterministic).
+    Defaults = the entry point's defaults."""
+    max_parallel: int = Field(1, ge=1)
+    chunks_per_history: int = Field(50, ge=1)
+    activity_timeout_s: int = Field(6 * 3600, ge=1)
+    heartbeat_timeout_s: int = Field(600, ge=1)
+    max_attempts: int = Field(3, ge=1)
+    retry_initial_interval_s: float = Field(60.0, gt=0)
+    retry_max_interval_s: float = Field(1800.0, gt=0)
+    poll_interval_s: int = Field(30, ge=1)
+
+
 class PrepareRunOutput(BaseModel):
     """The run's size and, for a resumed run, where to continue: the first
     phase not finished and its first chunk not done (read from the done
-    markers in the run directory)."""
+    markers in the run directory); and how to schedule the activities."""
     n_chunks: int = Field(ge=0)
     resumed: bool = False
     phase: Phase = 'materials'
     next_chunk: int = Field(0, ge=0)
+    schedule: ScheduleOptions = Field(default_factory=ScheduleOptions)
 
 
 class ChunkOutput(BaseModel):

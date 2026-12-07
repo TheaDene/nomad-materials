@@ -240,10 +240,3 @@ class NomadClient:
             required=required, response_bytes=self._last_bytes,
             duration_s=seconds, attempts=attempts)
 
-    def fetch_representative_systems(self, entry_ids: list[str], *,
-                                     owner: str = "public") -> list[dict]:
-        """All run[0].system with their is_representative flag
-        (material_ids.REPR_SYSTEM_REQUIRED), to recompute NOMAD's material_id."""
-        from .material_ids import REPR_SYSTEM_REQUIRED
-        return self.fetch_archives(entry_ids, owner=owner,
-                                   required=REPR_SYSTEM_REQUIRED, label="repr-system")

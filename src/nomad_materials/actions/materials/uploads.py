@@ -35,6 +35,15 @@ class NomadUploads:
             errors=tuple(upload.errors or ())
             if upload.process_status == ProcessStatus.FAILURE else ())
 
+    def failed_entries(self, upload_id: str) -> list[dict]:
+        """Entries whose processing failed: {entry_id, mainfile, errors}."""
+        from nomad.processing import Entry, ProcessStatus
+
+        return [{"entry_id": e.entry_id, "mainfile": e.mainfile,
+                 "errors": [str(x) for x in (e.errors or [])]}
+                for e in Entry.objects(upload_id=upload_id,
+                                       process_status=ProcessStatus.FAILURE)]
+
     def create(self, upload_id: str, user_id: str, name: str) -> None:
         """A new, empty upload with this id, owned by ``user_id``."""
         from datetime import datetime, timezone

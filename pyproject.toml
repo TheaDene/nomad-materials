@@ -128,6 +128,11 @@ nomad_materials_schema = "nomad_materials.schema_packages:materials_schema_entry
 nomad_materials_parser = "nomad_materials.parsers:materials_parser_entry_point"
 materials_action = "nomad_materials.actions.materials:materials_action"
 
+[tool.pytest.ini_options]
+markers = [
+    "slow: starts worker processes or a Temporal test server (process pool, activities, workflow); deselect with -m 'not slow'",
+]
+
 [tool.cruft]
 # Avoid updating workflow files, this leads to permissions issues
 skip = [".github/*"]

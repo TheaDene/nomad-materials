@@ -48,6 +48,19 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
                     'MBTR). Fetching is always one chunk at a time (shared disk). '
                     '1 = everything sequential.',
     )
+    compute_processes: int = Field(
+        1, ge=1,
+        description='Worker processes of one compute_chunk activity: its '
+                    'materials (structures, MatID, representative, symmetry, '
+                    'MBTR) run there, on their main thread and beside the GIL. '
+                    'CPU cores used by compute: max_parallel x compute_processes.',
+    )
+    material_timeout_s: float = Field(
+        600.0, gt=0,
+        description='Longest computation of one material. Beyond it its worker '
+                    'process is killed and replaced, the material is listed in '
+                    'failures.jsonl (stage compute) and the chunk goes on.',
+    )
     chunks_per_history: int = Field(
         50, ge=1,
         description='Chunks handled before the workflow continues as new, to keep '

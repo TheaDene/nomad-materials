@@ -30,7 +30,6 @@ import time
 from collections.abc import Iterable, Iterator
 
 from .local_source import MATERIAL_ID_KEY
-from .material_ids import REPR_SYSTEM_REQUIRED
 from .nomad_data import ARCHIVE_REQUIRED
 
 # parser_name of the materials parser's own entries (MaterialsEntry)
@@ -200,10 +199,6 @@ class NomadInternalSource:
                         continue
             finally:
                 files.close()
-
-    def fetch_representative_systems(self, entry_ids, **_):
-        return self.fetch_archives(entry_ids, required=REPR_SYSTEM_REQUIRED,
-                                   label="repr-system")
 
     # -- reporting / provenance ------------------------------------------------ #
     def _report(self, endpoint, *, required, query, page_no, data, total, seconds):

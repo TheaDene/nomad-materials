@@ -1,7 +1,7 @@
 # Replacing the materials parser by a NOMAD Action
 
-Status 2026-12-04: steps 1–4 committed (branch `materials-action`); step 5
-implemented, not committed, waiting for review. Steps 6–11 open.
+Status 2026-12-04: steps 1–5 committed (branch `materials-action`); step 6
+implemented, not committed, waiting for review. Steps 7–11 open.
 
 ## Approach
 
@@ -221,8 +221,10 @@ action_artifacts_dir()/materials/
    - **Sources.** API and Oasis resolve `atoms_ref` themselves (NOMAD's
      RequiredReader). `local_source.prune` does the same for stored data
      (keeps the reference, places the target at its path), so local hits
-     look like API hits. `DOWNLOAD_REQUIRED` = `ARCHIVE_REQUIRED` + the
-     material-id check's `run[0]` systems. Folders downloaded without the
+     look like API hits. `DOWNLOAD_REQUIRED` = `ARCHIVE_REQUIRED` (since
+     2026-12-07; before, all systems of all runs for the former material-id
+     recomputation: such folders are a superset and read the same, tested).
+     Folders downloaded without the
      topology are refused (`LocalDataError`): **`local_data/si10k`**
      (10,000 materials, 108,844 archives) and **`local_data/alexandria`**
      (100 materials, 2,000 archives) must be downloaded again into new
@@ -345,7 +347,7 @@ action_artifacts_dir()/materials/
      without topology refused), `tests/test_oasis_source.py`; fakes are
      API-shaped topology archives (`tests/nomad_fakes.py`).
 
-5. **Activities** (done 2026-12-04, not committed, waiting for review).
+5. **Activities** (done, committed 2565829).
    `actions/materials/activities.py`, `run_state.py`, `uploads.py`.
    - Synchronous functions (NOMAD's worker runs them in its thread pool),
      Temporal names prefixed `nomad_materials.materials.` (no clash with
@@ -405,7 +407,16 @@ action_artifacts_dir()/materials/
      validation, Temporal `ActivityEnvironment`);
      `tests/test_materials_db_api.py` (429 waits, cap, 120 s maximum, page
      ladder).
-   - **Downloads for step 10** (not started): only the si1k sample, into a
+   - **Downloads for step 10: done.** `local_data/si1k_topology`
+     (log `local_data/si1k_topology.download.log`), 2026-12-04 15:07–18:48:
+     18,340 archives for 1,000 materials, 404 MB, several 429 waits of
+     5–20 min. Made with the larger template (all systems of all runs); read
+     with the current `ARCHIVE_REQUIRED` as a superset (checked on 2,000 of
+     its archives: one system each, 1,511 archive / 485 MatID / 4 without
+     structure). It cannot be extended (download refuses another
+     `required`); future downloads use the smaller template. Kept by
+     decision 2026-12-07 instead of downloading again. Estimate before the
+     start: only the si1k sample, into a
      new folder (e.g. `local_data/si1k_topology`): 1000 materials, 67,119
      index entries, 18,340 archives (≤ 20 per material). Measured on 200 of
      them (live, 2026-12-04): 16.4 KB per archive on average (median
@@ -415,18 +426,86 @@ action_artifacts_dir()/materials/
      (earlier: 5–30 min each), so about 1.5–2.5 h. si10k and alexandria
      later.
 
-6. **Workflow.**
-   - Phases (`Phase`): materials (fetch serial, compute up to
-     `max_parallel` chunks at once) → neighbors → (create_upload) entries →
-     processing → finalize.
-   - After `chunks_per_history` chunks, `workflow.continue_as_new` with
-     `resume_run_id` only; `prepare_run` tells where to continue. All real
-     state is on disk, so the history stays small.
-   - Upload processing: `start_processing`, then `get_processing_status` +
-     `workflow.sleep(poll_interval_s)` until done; no long blocking activity.
-   - `start_to_close_timeout`, `heartbeat_timeout`,
-     `RetryPolicy(maximum_attempts=max_attempts)`; bad input and
-     config-hash mismatch are non-retryable.
+6. **Workflow** (done 2026-12-04, not committed, waiting for review).
+   `actions/materials/workflows.py`.
+   - `prepare_run` first (with default timeouts); it returns the run size,
+     where a resumed run goes on, and the deployment's scheduling options
+     (`ScheduleOptions`: max_parallel, chunks_per_history, timeouts,
+     retries, poll interval). The workflow cannot read NOMAD's config; an
+     activity result is recorded, so replays stay deterministic.
+   - New run id: `workflow.uuid4()` (deterministic). Resume: the action is
+     started with `resume_run_id`.
+   - materials: `fetch_chunk` one chunk at a time, `compute_chunk` of the
+     fetched chunks up to `max_parallel` at once, overlapping with the next
+     fetch → neighbors → entries: `create_upload`, `build_entries_chunk` up
+     to `max_parallel` at once → processing: `start_processing`, then
+     `workflow.sleep(poll_interval_s)` + `get_processing_status` until done
+     → `finalize_run`.
+   - History: after `chunks_per_history` chunks (materials and entries
+     together) or 200 status polls, `continue_as_new` with `resume_run_id`
+     only; started work is awaited first.
+   - Every call: `start_to_close_timeout` (`activity_timeout_s`; 10 min for
+     the short ones), `heartbeat_timeout`, `RetryPolicy(initial
+     retry_initial_interval_s, ×2, max retry_max_interval_s,
+     max_attempts)`, `RunConfigError` non-retryable.
+   - Upload processing failed → `finalize_run` still writes result.json,
+     then the run fails (`UploadProcessingFailed`, non-retryable).
+   - `failure_exception_types=[Exception]`: an error in the workflow code
+     fails the run (resumable) instead of Temporal retrying the workflow
+     task forever (that is how the first version hung: `workflow.wait`
+     returns lists, the code expected sets; fixed).
+   - **MatID off the main thread** (found by the workflow tests): MatID's
+     `segfault_protect` registers a SIGSEGV handler (not a timeout: spglib
+     has segfaulted on invalid cells, MatID turns that into
+     `CellNormalizationError`) on every analysis, which only the main thread
+     may do; NOMAD runs activities in a thread pool, so every MatID call
+     failed there.
+   - **Compute in worker processes** (`materials_db/process_pool.py`,
+     `pipeline.compute_material`): `compute_chunk` runs every changed
+     material (structures incl. MatID, representative, record with
+     symmetry, MBTR row) as one task in `compute_processes` long-lived
+     `spawn` processes, on their main thread (MatID's handler works) and
+     beside the GIL; the activity thread only waits on the pipes (heartbeats
+     from the background thread) and writes everything (MatID cache,
+     records, MBTR rows via `describe_all`). A material running longer than
+     `material_timeout_s` (default 600 s, counted from when a started worker
+     gets it) has its worker killed and replaced, is a failure (stage
+     compute, "timeout after N s") and the chunk goes on; a worker that
+     dies (segfault) likewise. The parser and scripts run the same task
+     function in-process (`processes=0`, no timeout). Unchanged materials
+     whose MBTR row is missing get it from the workers too
+     (`compute_mbtr`, same timeout; a timeout leaves the material without
+     row, stage compute, retried next run): no CPU-heavy work runs on the
+     activity thread.
+   - CPU cores used by compute: `max_parallel × compute_processes`
+     (`compute_processes` default 1; for a big worker e.g. `max_parallel`
+     1–2 and `compute_processes` = cores). Starting the workers costs ~3 s
+     per compute activity (imports), the full test suite 32 s → ~220 s;
+     those tests are marked `slow` (`pytest -m "not slow"`: ~25 s).
+   - No MatID call outside the worker processes remains, so the
+     thread-aware MatID patch (`matid_threads.py`) is gone.
+   - **Entries NOMAD failed to process:** `finalize_run` lists them
+     (`uploads.failed_entries`: Entry process_status FAILURE) in
+     `failures.jsonl` (stage processing, NOMAD's errors) and counts them
+     (`n_failed_entries` in the output and result.json).
+   - **Material-id check** (`pipeline._check_material_ids`, informational;
+     decision 2026-12-07): every sampled entry's archive
+     `results.material.material_id` is compared with the material_id it was
+     queried for (search index): counts (agree / disagree / missing) and
+     one log line per disagreeing material; grouping always uses the
+     queried id. No extra request and no computation (the id comes with the
+     one archive read). Entries without an archive material_id are only
+     counted: NOMAD's id is no longer recomputed (removed:
+     `computed_material_ids`, `REPR_SYSTEM_REQUIRED`,
+     `fetch_representative_systems`); `material_ids.bulk_material_id` stays
+     as a check of the MatID chain.
+   - Tests: `tests/actions/test_workflow.py` on Temporal's time-skipping
+     test server (downloaded by the SDK), real activities with the fakes of
+     `tests/actions/conftest.py`: whole run with max_parallel 1 and 2 and
+     polling, continue-as-new chain, unknown run not retried, failed run
+     resumed by its run id, failed upload processing, a bug in the
+     workflow fails the run (checked: without the guard it hangs). Every
+     workflow has a 120 s limit in the tests.
 
 7. **Upload per run.** `create_upload` runs once per run: the upload_id is
    stored in `upload.json` right after creation and reused on retry/resume.

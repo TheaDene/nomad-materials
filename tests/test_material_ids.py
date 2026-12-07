@@ -1,4 +1,5 @@
-"""Grouping by the queried material_id and NOMAD's recomputed material_id."""
+"""Grouping by the queried material_id, the material-id check (archive vs
+index), and NOMAD's bulk material_id reproduced with the MatID chain."""
 import json
 
 import numpy as np
@@ -14,7 +15,6 @@ from nomad_materials.data_processing.materials_db import pipeline  # noqa: E402
 from nomad_materials.data_processing.materials_db.material_ids import (  # noqa: E402
     atoms_from_archive_system,
     bulk_material_id,
-    material_id_from_hit,
 )
 
 SI_DIAMOND_ID = "fh3UBjhUVm4nxzeRd2JJuqw5oXYa"     # NOMAD's material_id of Si (Fd-3m)
@@ -34,15 +34,6 @@ def test_bulk_material_id_reproduces_nomad():
     assert bulk_material_id(a) == SI_DIAMOND_ID
 
 
-def test_representative_system_is_used():
-    hit = {"entry_id": "e", "archive": {"run": [{"system": [
-        system_dict(bulk("Si", "diamond", a=5.43), representative=True),
-        system_dict(bulk("Cu", "fcc", a=3.6), representative=False)]}]}}
-    assert material_id_from_hit(hit) == (SI_DIAMOND_ID, None)
-    hit["archive"]["run"][0]["system"] = []
-    assert material_id_from_hit(hit) == (None, "no run.system")
-
-
 # --------------------------------------------------------------------------- #
 def conventional_hit(eid, archive_mid, a=5.43):
     at = bulk("Si", "diamond", a=a, cubic=True)
@@ -52,7 +43,7 @@ def conventional_hit(eid, archive_mid, a=5.43):
 
 class FakeClient:
     """Index: 3 entries of material Q. Archive: e1 says Q, e2 says OTHER,
-    e3 has no material_id (and its system hashes to Si = SI_DIAMOND_ID)."""
+    e3 has no material_id."""
 
     def __init__(self):
         self.archive = {"e1": conventional_hit("e1", "Q"),
@@ -64,10 +55,6 @@ class FakeClient:
 
     def fetch_archives(self, ids):
         return [self.archive[e] for e in ids]
-
-    def fetch_representative_systems(self, ids):
-        return [{"entry_id": e, "archive": {"run": [{"system": [
-            system_dict(bulk("Si", "diamond", a=5.43))]}]}} for e in ids]
 
 
 class FakeCalc:
@@ -92,11 +79,8 @@ def test_entries_are_grouped_by_the_queried_material_id(tmp_path):
     assert [r["kvp"]["material_id"] for r in rows] == ["Q"]
     assert rows[0]["data"]["source_entry_ids"] == ["e1", "e2", "e3"]
     c = timer.counts["material_ids"]
-    assert (c["n_archive_agree"], c["n_archive_disagree"], c["n_archive_id_missing"],
-            c["n_computed_disagree"]) == (1, 1, 1, 1)
+    assert (c["n_archive_agree"], c["n_archive_disagree"], c["n_archive_id_missing"]
+            ) == (1, 1, 1)
+    assert not any(k.startswith("n_computed") for k in c)   # nothing recomputed
     assert any("archive material_id OTHER" in m for m in logs)
-    assert any(f"computed material_id {SI_DIAMOND_ID}" in m for m in logs)
-    lines = (tmp_path / "material_ids.jsonl").read_text().splitlines()
-    cached = [json.loads(x) for x in lines]
-    assert cached[0]["entry_id"] == "e3"
-    assert cached[0]["computed_material_id"] == SI_DIAMOND_ID
+    assert not (tmp_path / "material_ids.jsonl").exists()
