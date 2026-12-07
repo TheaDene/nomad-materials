@@ -1,13 +1,19 @@
 # Replacing the materials parser by a NOMAD Action
 
-Status 2026-12-07: steps 1–6 committed (branch `materials-action`, step 6 =
-a939565); step 7 done (in step 5); step 8 reworked after review (data
-section only), not committed, waiting for review. Steps 9–11 open.
+Status 2026-12-07: steps 1–8 committed (branch `materials-action`, step 8 =
+2285e1a); step 9 done, not committed, waiting for review; step 10 stage 1
+(smoke test, 20 si1k materials) passed; the full si1k comparison, 10a and 11
+open.
 
 ## Invariants
 
-- A MaterialsEntry writes only into its own data section; nothing into
-  `results.*`.
+- A MaterialsEntry writes only into its own data section, plus
+  `results.material.elements` (for the periodic-table filter); nothing else
+  in `results.*` (decision 2026-12-07: a narrow, documented exception,
+  because NOMAD 2.0.1 indexes no list-valued plugin quantity; step 9). The
+  search index derives `n_elements` and `elements_exclusive` from it and
+  shows `structural_type`'s default "not processed"; the entry writes none
+  of them.
 - Source entries, archives and uploads are read-only.
 - MaterialsEntries appear only in the materials app (the Entries app
   excepted, by design; the ELN app: see "Before production").
@@ -541,6 +547,7 @@ action_artifacts_dir()/materials/
      lattice, point group, Hall, prototype name/AFLOW label,
      Strukturbericht, `wyckoff_sets` (`ResolvedWyckoffSet`), and
      `check_problems`.
+   - (Step 9 later adds one exception: `results.material.elements`.)
    - `normalize` writes nothing outside the data section: no `results.*`
      (no topology, no material_id, no formula), no symmetry analysis (`matid`
      no longer imported by the schema; tests fail on any MatID or spglib
@@ -600,16 +607,77 @@ action_artifacts_dir()/materials/
      results), `tests/actions/test_activities.py` (check problems counted,
      source folder never written), `tests/test_oasis_source.py` (only read).
 
-9. **Configuration.** The Oasis source must not read the action's own
-   entries as source entries: `oasis_source.EXCLUDED_PARSERS` only knows
-   the parser; the archive.json entries the action writes need excluding
-   too (by their `MaterialsEntry` definition). `nomad.yaml`: the parser options move to
-   `nomad_materials.actions.materials:materials_action`; `cache_dir` default
-   `action_artifacts_dir()/materials/stores` (reachable from every CPU
-   worker). Workers: `nomad admin run action-cpu-worker` and the internal
-   worker (upload processing runs on Temporal too).
+9. **Configuration** (done 2026-12-07, not committed, waiting for review).
+   - Materials app (`apps/__init__.py`): the formula column and the
+     formula filter read `data.reduced_formula` (new: reduced, IUPAC order
+     as NOMAD's `chemical_formula_iupac`, e.g. `Si`, `SiC`; written by
+     `build_entries`); `data.formula` stays the representative cell's Hill
+     formula (`Si8`, `C4Si4`), an extra, unselected column "Cell formula".
+   - **Element filter** (decision 2026-12-07): NOMAD 2.0.1 indexes only
+     scalar plugin quantities (`elasticsearch_extension.
+     create_dynamic_quantity_annotation`: `shape != []` → not indexed), and
+     the API refuses a whole request naming a non-indexed quantity (422), so
+     a periodic table on `data.elements` cannot work. `normalize` therefore
+     copies `data.elements` into `results.material.elements` and writes
+     nothing else into results (no material_id, composition, topology,
+     symmetry, formulas, method); the periodic-table menu item and widget
+     read `results.material.elements`. Checked with NOMAD's full
+     processing of action-style archive.json entries: the stored archive's
+     `results.material` is exactly `{elements}`; the index adds
+     `n_elements`, `elements_exclusive` (derived) and `structural_type: not
+     processed` (default). App listing unchanged: entries and eln yes,
+     calculations no, materials yes. Tests: normalize (exactly the elements;
+     none without elements; two elements), `tests/test_processing_oasis.py`
+     (the app's locked filter + `results.material.elements:any` finds the
+     entries; O finds none), `tests/apps/test_app.py` (every app quantity is
+     a scalar data quantity or `results.material.elements`). Other options
+     considered and not taken: a scalar chemical system, a text quantity,
+     118 per-element scalars, list-valued plugin search quantities from the
+     NOMAD team, no element filter.
+   - Figure links: this Oasis serves the GUI under `/nomad-oasis/gui/v2`, so
+     the default `entry_url` (`/apps/materials/{entry_id}` on the host root)
+     is a 404. `nomad.yaml` sets it for the action to
+     `http://localhost:8000/nomad-oasis/gui/v2/apps/materials/{entry_id}`
+     (the parser's options are unchanged, so its entries keep the 404 links).
+   - Oasis source: besides the parser's entries (`EXCLUDED_PARSERS`) every
+     entry with `entry_type = MaterialsEntry` is left out
+     (`EXCLUDED_ENTRY_TYPES`; the action's entries are parsed by NOMAD's
+     archive.json parser, so `parser_name` does not tell them apart).
+   - `nomad-FAIR/nomad.yaml` (the Oasis' config, outside this repo):
+     `nomad_materials.actions.materials:materials_action` with `source:
+     local`, `data_dir: local_data/si1k_topology` (absolute path),
+     `chunk_size: 100`, `max_parallel: 1`, `compute_processes: 4`;
+     `cache_dir` unset = `<fs.actions>/artifacts/materials/stores`
+     (`.volumes/fs/actions/...` under nomad-FAIR), separate from the
+     parser's `.materials_cache_oasis`. The parser's options stay.
+   - Plugin reinstalled into `venv_nomad_mat` (`pip install -e
+     '.[dev,cpu-action]'`; uv is not installed): registers the action's
+     entry point.
+   - `tests/test_processing_oasis.py` (skipped until the services ran):
+     expects the structure in the data section and only the elements in
+     `results.material`; it now also processes the built entries as the
+     action does (archive.json files, NOMAD's own parser) and searches them.
+   - Backup of the Oasis config before step 9:
+     `nomad-FAIR/nomad.yaml.before-step9`.
 
 10. **Tests.**
+    - **Stage 1, smoke test (2026-12-07, run `99b4f4a7-…`, upload
+      `1Xnx3qtxyOtYzwxXedJhU9`):** the first 20 si1k material_ids,
+      `max_per_material` 20, the download's query. Started with the code
+      path of `POST /actions/{id}/start` (`validate_action_arg` +
+      `action_service.a_start`, as the Oasis' only user; no browser was
+      available to fill in the GUI form). Workflow COMPLETED in 46 s
+      (fetch 7.7 s, compute 7.2 s, neighbors 0.02 s, entries 0.5 s,
+      processing 30 s); 20 entries, 0 failures, 0 structure-check
+      problems, 0 symmetry disagreements; 11 archive / 9 MatID sources;
+      results holds only an empty `properties`; 10 neighbors each, all
+      within the run; `knn_nearest_url` 20/20 and figure links 200/200
+      point to entries of the upload (`nearest_neighbors[].entry_id` is the
+      neighbor's representative *source* entry, by design). The action
+      document stays `PENDING` until the API reads its status (NOMAD syncs
+      it from Temporal on read) and has no `upload_id` (ours is in
+      result.json). Built before `entry_url` was set: its figure links
+      are the 404 ones.
     - Activities idempotent: each run twice gives the same files.
     - Interrupted run + resume gives the same result as an uninterrupted run
       (kill after fetch chunk 1, after compute, after create_upload).
@@ -641,22 +709,29 @@ action_artifacts_dir()/materials/
 
 ## Services for the Oasis tests and step 10
 
-From `nomad-distro-dev` (its `docker-compose.yaml` and poe tasks):
+On this machine (checked 2026-12-07): `nomad-distro-dev` has no NOMAD
+checkout (empty submodule) and `uv` is not installed. The Oasis runs from
+`venv_nomad_mat` (nomad-lab 2.0.1, this plugin editable) with
+`nomad-FAIR/nomad.yaml`, i.e. with `nomad-FAIR` as working directory; its
+containers come from `nomad-FAIR/ops/docker-compose/infrastructure`
+(existing volumes `infrastructure_nomad_*`).
 
 | service | needed for | start |
 |---|---|---|
-| MongoDB (27017) | Oasis tests (`tests/test_processing_oasis.py`), step 10 | `docker compose up -d mongo` |
-| Elasticsearch (9200) | Oasis tests, step 10 | `docker compose up -d elastic` |
-| Temporal (7233, UI 8080) | step 10 (actions, upload processing) | `docker compose up -d temporal` |
-| NOMAD app + internal worker | step 10 (API/GUI; upload processing) | `uv run poe start` (`nomad admin run appworker --dev`: both) |
-| CPU worker | step 10 (the action's activities) | `uv run poe cpuworker` (`nomad admin run action-cpu-worker`) |
+| MongoDB (27017), Elasticsearch (9200), Temporal (7233, UI 8080) | Oasis tests (mongo, elastic), step 10 (all three) | `cd nomad-FAIR/ops/docker-compose/infrastructure && docker compose up -d mongo elastic temporal` |
+| NOMAD app (8000) + internal worker | step 10: API/GUI, upload processing | `cd nomad-FAIR && NOMAD_SERVICES_MODE=development nohup ../nomad-materials/venv_nomad_mat/bin/nomad admin run appworker --dev >> ../nomad-materials/local_data/oasis_logs/appworker.log 2>&1 &` |
+| CPU worker | step 10: the action's activities | `cd nomad-FAIR && NOMAD_SERVICES_MODE=development nohup ../nomad-materials/venv_nomad_mat/bin/nomad admin run action-cpu-worker >> ../nomad-materials/local_data/oasis_logs/cpuworker.log 2>&1 &` |
 
-All three containers at once: `uv run poe docker` (`docker compose up -d`).
-The Oasis tests need only MongoDB and Elasticsearch (they skip otherwise);
-`venv_nomad_mat/bin/python -m pytest tests/test_processing_oasis.py`.
-The workers must run with nomad-materials installed (reinstall after
-pulling: the action's entry point) and with the nomad.yaml that has the
-action's options.
+Worker logs: `local_data/oasis_logs/` (git-ignored, appended, survives
+reboots; `/tmp` does not). Stop a worker with `kill <pid>` of its `nomad
+admin run` process (its child processes end with it).
+(With a working nomad-distro-dev: `uv run poe docker`, `uv run poe start`,
+`uv run poe cpuworker`.) GUI: http://localhost:8000/nomad-oasis/gui/v2/;
+Temporal UI: http://localhost:8080. Oasis tests:
+`venv_nomad_mat/bin/python -m pytest tests/test_processing_oasis.py` (they
+skip without mongo and elastic). Reinstall the plugin after changing entry
+points (`venv_nomad_mat/bin/pip install -e '.[dev,cpu-action]'`) and restart
+the workers after code changes.
 
 ## Before production (not now)
 
@@ -673,6 +748,15 @@ production run:
   lists every MaterialsEntry; app filters can only require values, not
   exclude them. Discuss with the NOMAD team (Oasis configuration left
   unchanged for now).
+- **Relative artifact paths:** `fs.actions` is relative in this Oasis
+  (`.volumes/fs/actions`), so the run directory, the stores and
+  `failures_file` in result.json are relative to the worker's working
+  directory; every worker must start in the same directory. Production:
+  an absolute `fs.actions` on storage all CPU workers share.
+- **Action document `upload_id`:** NOMAD's action record has an
+  `upload_id` field the action does not set (the upload is created inside
+  the run); whether the GUI links the upload from there: check with the
+  NOMAD team.
 - **Packaging:** `src/nomad_materials/data_processing/` holds ~7.9 GB of
   research scripts and data next to the pipeline (`materials_db/`). Before
   any release move them out of `src/`, or exclude them from the wheel and

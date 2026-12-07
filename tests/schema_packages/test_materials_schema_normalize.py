@@ -1,7 +1,8 @@
-"""MaterialsEntry.normalize: only checks the resolved structure in the data
-section (problems into resolved_structure.check_problems, one warning);
-writes nothing into NOMAD's results section and never runs MatID or
-spglib. The cell is stored in SI units."""
+"""MaterialsEntry.normalize: checks the resolved structure in the data
+section (problems into resolved_structure.check_problems, one warning) and
+copies the elements into results.material.elements -- the only value it
+writes into NOMAD's results section; never runs MatID or spglib. The cell is
+stored in SI units."""
 
 import logging
 
@@ -66,9 +67,14 @@ def no_symmetry_analysis(monkeypatch):
     forbid_symmetry_analysis(monkeypatch)
 
 
-def normalize(rs, formula='Si'):
+ONLY_ELEMENTS = {'material': {'elements': ['Si']}}
+
+
+def normalize(rs, formula='Si', elements=('Si',)):
     entry = MaterialsEntry(formula=formula, material_id='material-1',
                            resolved_structure=rs)
+    if elements is not None:
+        entry.elements = list(elements)
     archive = EntryArchive(data=entry)
     log = Logger()
     entry.normalize(archive, log)
@@ -79,12 +85,13 @@ def results_content(archive):
     return archive.results.m_to_dict() if archive.results is not None else {}
 
 
-def test_valid_structure_passes_and_nothing_goes_into_results():
+def test_valid_structure_passes_and_only_the_elements_go_into_results():
     archive, log = normalize(resolved())
     rs = archive.data.resolved_structure
     assert rs.check_problems is None and log.warnings == []
-    # NOMAD's EntryData.normalize adds an empty results section; nothing in it
-    assert results_content(archive) == {}
+    # results.material holds exactly the elements: no material_id,
+    # composition, topology, symmetry, formulas or method
+    assert results_content(archive) == ONLY_ELEMENTS
     # the resolved values stay as they were stored
     assert (rs.space_group_number, rs.prototype_name) == (227, 'diamond')
     assert rs.wyckoff_sets[0].x == 0.125
@@ -116,7 +123,7 @@ def test_problems_are_recorded_in_the_data_section(change, problem):
     problems = archive.data.resolved_structure.check_problems
     assert any(problem in p for p in problems)
     assert len(log.warnings) == 1 and problem in log.warnings[0]
-    assert results_content(archive) == {}
+    assert results_content(archive) == ONLY_ELEMENTS
 
 
 def test_composition_must_match_the_formula():
@@ -127,7 +134,24 @@ def test_composition_must_match_the_formula():
 
 def test_entry_without_resolved_structure():
     archive, log = normalize(None)
-    assert log.warnings == [] and results_content(archive) == {}
+    assert log.warnings == [] and results_content(archive) == ONLY_ELEMENTS
+
+
+def test_entry_without_elements_writes_nothing_into_results():
+    archive, _ = normalize(resolved(), elements=None)
+    # NOMAD's EntryData.normalize adds an empty results section; nothing in it
+    assert results_content(archive) == {}
+
+
+def test_multi_element_entry():
+    rs = resolved(labels=['Si'] * 4 + ['C'] * 4,
+                  wyckoff_sets=[dict(wyckoff_letter='a', element='Si',
+                                     indices=[0, 1, 2, 3]),
+                                dict(wyckoff_letter='c', element='C',
+                                     indices=[4, 5, 6, 7])])
+    archive, log = normalize(rs, formula='C4Si4', elements=('C', 'Si'))
+    assert log.warnings == []
+    assert results_content(archive) == {'material': {'elements': ['C', 'Si']}}
 
 
 def test_normalize_runs_with_a_standard_logger():
@@ -170,5 +194,6 @@ def test_built_entries_carry_the_checked_resolved_structure(tmp_path, monkeypatc
         fresh = Archive(data=MaterialsEntry.m_from_dict(data))
         fresh.data.normalize(fresh, Logger())
         assert fresh.data.resolved_structure.check_problems is None
-        assert results_content(fresh) == {}
+        assert results_content(fresh) == ONLY_ELEMENTS
+        assert (data['formula'], data['reduced_formula']) == ('Si8', 'Si')
     assert sources == {'Q': 'archive', 'R': 'matid'}

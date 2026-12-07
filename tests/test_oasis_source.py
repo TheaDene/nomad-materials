@@ -21,6 +21,7 @@ from nomad_materials.data_processing.materials_db.oasis_source import (
 )
 
 AIMS = "electronicparsers:fhiaims_parser_entry_point"
+ARCHIVE_JSON = "parsers/archive"       # NOMAD's parser of the action's entries
 OWN = next(iter(oasis_source.EXCLUDED_PARSERS))
 
 
@@ -38,10 +39,14 @@ def _archive(eid, uid, mid):
 
 
 # entry_id -> (upload_id, material_id, parser_name); e9 is a MaterialsEntry
+# of the parser, e8 one of the action (archive.json, told apart by entry_type
+# only; a material id here would be a bug elsewhere, it is still left out)
 ENTRIES = {
     "e1": ("u1", "mA", AIMS), "e2": ("u1", "mA", AIMS), "e3": ("u2", "mB", AIMS),
     "e4": ("u2", "mB", AIMS), "e5": ("u3", "mA", AIMS), "e9": ("u9", "mA", OWN),
+    "e8": ("u8", "mB", ARCHIVE_JSON),
 }
+ENTRY_TYPES = {"e8": "MaterialsEntry", "e9": "MaterialsEntry"}
 NO_ARCHIVE = {"e4"}          # parse failed: in the index, no archive
 
 
@@ -74,8 +79,10 @@ def nomad(monkeypatch, tmp_path):
         after = pagination.page_after_value
         ids = [e for e in ids if after is None or e > after]
         page = ids[:pagination.page_size]
-        data = [{"entry_id": e, "upload_id": ENTRIES[e][0], "parser_name": ENTRIES[e][2],
-                 "results": {"material": {"material_id": ENTRIES[e][1]}}} for e in page]
+        data = [{"entry_id": e, "upload_id": ENTRIES[e][0],
+                 "parser_name": ENTRIES[e][2], "entry_type": ENTRY_TYPES.get(e),
+                 "results": {"material": {"material_id": ENTRIES[e][1]}}}
+                for e in page]
         more = len(ids) > len(page)
         return SimpleNamespace(data=data, pagination=SimpleNamespace(
             total=len(ids), next_page_after_value=page[-1] if more else None))
@@ -129,8 +136,8 @@ def test_the_index_pages_through_all_hits_and_skips_materials_entries(nomad):
     src = NomadInternalSource(page_size=2)
     got = list(src.iter_index({"results.material.material_id": {"any": ["mA", "mB"]}}))
     assert got == [("e1", "mA"), ("e2", "mA"), ("e3", "mB"), ("e4", "mB"),
-                   ("e5", "mA")]                      # e9 (MaterialsEntry) left out
-    assert src.n_requests == 3                        # 6 hits, pages of 2
+                   ("e5", "mA")]           # e8, e9 (MaterialsEntry) left out
+    assert src.n_requests == 4                        # 7 hits, pages of 2
     assert all(owner is None for owner, _, _ in nomad.searches)
 
 
@@ -172,7 +179,7 @@ def test_requests_are_reported_like_api_requests(nomad):
     list(src.iter_index({"results.material.material_id": {"any": ["mB"]}}))
     src.fetch_archives(["e3"])
     assert [f["endpoint"] for f in seen] == ["entries/query", "entries/archive/query"]
-    assert [f["n_hits"] for f in seen] == [2, 1]
+    assert [f["n_hits"] for f in seen] == [3, 1]     # search hits incl. e8
     assert seen[1]["required"] == "archive"
 
 

@@ -105,15 +105,21 @@ def resolved_structure(record: dict):
     return rs
 
 
-def closest_material_label(record: dict | None, similarity) -> str | None:
-    """'SiC (F-43m) · 0.971' for the record of the closest neighbour: the
-    reduced IUPAC formula, as results.material.chemical_formula_iupac (the
-    app's formula column)."""
+def reduced_formula(formula: str) -> str:
+    """Reduced formula in IUPAC order (Si8 -> Si, C4Si4 -> SiC), as NOMAD's
+    chemical_formula_iupac and the closest-material label."""
     from nomad.atomutils import Formula
 
+    return Formula(formula).format('iupac')
+
+
+def closest_material_label(record: dict | None, similarity) -> str | None:
+    """'SiC (F-43m) · 0.971' for the record of the closest neighbour: the
+    reduced IUPAC formula, as data.reduced_formula (the app's formula
+    column)."""
     if not record or similarity is None:
         return None
-    formula = Formula(record['formula']).format('iupac')
+    formula = reduced_formula(record['formula'])
     space_group = (record.get('symmetry') or {}).get('space_group_symbol')
     name = f'{formula} ({space_group})' if space_group else formula
     return f'{name} · {similarity:.3f}'
@@ -157,6 +163,7 @@ class EntryBuilder:
         materials.material_id = mid
         materials.name = mid
         materials.formula = Builder.formula_hill(counts)
+        materials.reduced_formula = reduced_formula(materials.formula)
         materials.elements = sorted(counts)
         materials.n_elements = len(counts)
 

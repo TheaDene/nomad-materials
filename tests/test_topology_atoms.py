@@ -68,14 +68,12 @@ def test_stored_cell_in_metres(entries, mid):
 
 
 @pytest.mark.parametrize("mid", sorted(MATERIALS))
-def test_nothing_is_written_into_results(entries, mid):
-    """A MaterialsEntry keeps out of NOMAD's results section, so it is not
-    listed in NOMAD's calculation and material searches. (NOMAD's own
-    EntryData.normalize, the base of every data section, adds an EMPTY
-    results section; nothing is in it.)"""
+def test_only_the_elements_are_written_into_results(entries, mid):
+    """A MaterialsEntry writes only results.material.elements (for the
+    Materials app's periodic table); nothing else of NOMAD's results
+    section, so it is not listed in NOMAD's calculation searches."""
     children, _ = entries
-    results = children[mid].results
-    assert results is None or results.m_to_dict() == {}
+    assert children[mid].results.m_to_dict() == {'material': {'elements': ['Si']}}
 
 
 def test_figures_logged_and_counted(entries):

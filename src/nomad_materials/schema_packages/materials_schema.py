@@ -1,8 +1,10 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
 """Schema of the Materials entries. A MaterialsEntry keeps everything in its
-own data section: its normalize never writes into NOMAD's ``results``
-section, so the entries appear only in the Materials app, not in NOMAD's
-calculation or material searches."""
+own data section. The one, documented exception (ACTION_PLAN.md,
+Invariants): normalize copies the data section's elements into
+``results.material.elements``, for the Materials app's periodic-table filter
+(NOMAD 2.0.1 does not index list-valued plugin quantities). Nothing else goes
+into ``results``."""
 import numpy as np
 from nomad.datamodel.data import ArchiveSection, Schema
 from nomad.datamodel.metainfo.plot import PlotSection
@@ -147,7 +149,17 @@ class MaterialsEntry(PlotSection, Schema):
     one does not, so the stored figures are kept."""
 
     material_id = Quantity(type=str)
-    formula = Quantity(type=str)
+    formula = Quantity(
+        type=str,
+        description='Formula of the representative cell, Hill order (e.g. Si8, '
+                    'C4Si4).',
+    )
+    reduced_formula = Quantity(
+        type=str,
+        description='Reduced formula, IUPAC order (e.g. Si, SiC), as NOMAD\'s '
+                    'chemical_formula_iupac: the Materials app\'s formula column '
+                    'and filter.',
+    )
     name = Quantity(type=str)
 
     elements = Quantity(type=str, shape=['*'])
@@ -407,10 +419,12 @@ class MaterialsEntry(PlotSection, Schema):
     )
 
     def normalize(self, archive, logger):
-        """Only checks the resolved structure (problems into
-        ``resolved_structure.check_problems``, one warning). Writes nothing
-        outside this data section: no results, no symmetry analysis."""
+        """Copies ``elements`` into ``results.material.elements`` (the only
+        value written outside this data section) and checks the resolved
+        structure (problems into ``resolved_structure.check_problems``, one
+        warning). No symmetry analysis, no fetching."""
         super().normalize(archive, logger)
+        copy_elements_to_results(self, archive)
         rs = self.resolved_structure
         if rs is None:
             return
@@ -419,6 +433,19 @@ class MaterialsEntry(PlotSection, Schema):
         if problems:
             logger.warning(f'{self.material_id}: resolved structure failed the '
                            'checks: ' + '; '.join(problems))
+
+
+def copy_elements_to_results(entry: MaterialsEntry, archive) -> None:
+    """results.material = Material(elements) and nothing else: for the
+    periodic-table filter of the Materials app (ACTION_PLAN.md,
+    Invariants). Without elements nothing is written."""
+    from nomad.datamodel.results import Material, Results
+
+    if not entry.elements:
+        return
+    if archive.results is None:
+        archive.results = Results()
+    archive.results.material = Material(elements=list(entry.elements))
 
 
 def check_resolved_structure(rs: ResolvedStructure, formula) -> list[str]:

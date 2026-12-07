@@ -19,8 +19,10 @@ published or not, which is what a local Oasis and a server-side Action
 want. Any owner of the API ('public', 'visible', 'user', ...) can be given
 instead, with ``user_id`` where the owner needs one.
 
-Entries written by the materials parser itself are never part of the index
-(EXCLUDED_PARSERS): only the calculations the materials are made of are.
+The materials' own entries are never part of the index: neither those of
+the materials parser (EXCLUDED_PARSERS) nor any MaterialsEntry, whoever
+wrote it (EXCLUDED_ENTRY_TYPES: the action's archive.json entries). Only the
+calculations the materials are made of are.
 """
 from __future__ import annotations
 
@@ -34,6 +36,10 @@ from .nomad_data import ARCHIVE_REQUIRED
 
 # parser_name of the materials parser's own entries (MaterialsEntry)
 EXCLUDED_PARSERS = frozenset({"nomad_materials.parsers:materials_parser_entry_point"})
+# entry_type of every entry with a MaterialsEntry data section (the action's
+# entries are parsed by NOMAD's archive.json parser, so parser_name does not
+# tell them apart)
+EXCLUDED_ENTRY_TYPES = frozenset({"MaterialsEntry"})
 
 # Elasticsearch returns at most 10,000 hits per page
 MAX_PAGE_SIZE = 10_000
@@ -80,11 +86,13 @@ class NomadInternalSource:
     """MaterialsDataSource on the NOMAD installation's own storage."""
 
     def __init__(self, owner: str | None = None, user_id: str | None = None,
-                 page_size: int = 5000, excluded_parsers=EXCLUDED_PARSERS):
+                 page_size: int = 5000, excluded_parsers=EXCLUDED_PARSERS,
+                 excluded_entry_types=EXCLUDED_ENTRY_TYPES):
         _ensure_infrastructure()
         self.owner, self.user_id = owner, user_id
         self.page_size = min(int(page_size), MAX_PAGE_SIZE)
         self.excluded_parsers = frozenset(excluded_parsers)
+        self.excluded_entry_types = frozenset(excluded_entry_types)
         # same counters/hook as NomadClient, for the timing summary: one
         # "request" = one search page or one batch of archives read
         self.n_requests = 0
@@ -107,7 +115,7 @@ class NomadInternalSource:
 
     def iter_index(self, query: dict, **_) -> Iterator[tuple[str, str]]:
         """(entry_id, material_id) of every matching entry, by entry_id."""
-        include = ["entry_id", "parser_name", MATERIAL_ID_KEY]
+        include = ["entry_id", "parser_name", "entry_type", MATERIAL_ID_KEY]
         page_after, n_page = None, 0
         while True:
             t = time.perf_counter()
@@ -117,7 +125,8 @@ class NomadInternalSource:
                          seconds=time.perf_counter() - t)
             n_page += 1
             for hit in page.data:
-                if hit.get("parser_name") in self.excluded_parsers:
+                if (hit.get("parser_name") in self.excluded_parsers
+                        or hit.get("entry_type") in self.excluded_entry_types):
                     continue
                 mid = ((hit.get("results") or {}).get("material") or {}).get(
                     "material_id")

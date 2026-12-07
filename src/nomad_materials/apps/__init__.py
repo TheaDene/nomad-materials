@@ -100,12 +100,17 @@ MATERIALS = AppEntryPoint(
         ),
         filters_locked={'section_defs.definition_qualified_name': [f'{entry_schema}']},
         columns=[
-            # reduced formula (SiC, Si), the convention of the closest-material
-            # label (entries.closest_material_label)
+            # reduced formula (SiC, Si) from the data section, the convention
+            # of the closest-material label (entries.closest_material_label)
             Column(
-                quantity='results.material.chemical_formula_iupac',
+                quantity=f'data.reduced_formula#{entry_schema}',
                 label='Formula',
                 selected=True,
+            ),
+            Column(
+                quantity=f'data.formula#{entry_schema}',
+                label='Cell formula',
+                selected=False,
             ),
             Column(
                 quantity=f'data.space_group#{entry_schema}',
@@ -181,8 +186,13 @@ MATERIALS = AppEntryPoint(
                     # own apps use for their element menu)
                     size='xl',
                     items=[
+                        # results.material.elements: the one value a
+                        # MaterialsEntry writes into results (NOMAD 2.0.1
+                        # indexes no list-valued plugin quantity such as
+                        # data.elements; ACTION_PLAN.md, Invariants)
                         MenuItemPeriodicTable(quantity='results.material.elements'),
-                        MenuItemTerms(quantity=f'data.formula#{entry_schema}'),
+                        MenuItemTerms(
+                            quantity=f'data.reduced_formula#{entry_schema}'),
                     ],
                 ),
                 Menu(
