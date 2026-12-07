@@ -1,20 +1,14 @@
-"""results.material.topology[0] of a MaterialsEntry: atoms (structure viewer)
-with correct SI units, the cell, n_elements, for a representative with a
-NOMAD conventional cell and one with a MatID cell. Runs the query parser on
-a fake NOMAD client (tests/nomad_fakes.py), then the schema's normalize."""
+"""The resolved structure of a MaterialsEntry (data section, SI units) for a
+representative with a NOMAD conventional cell and one with a MatID cell, and
+nothing in results. Runs the query parser on a fake NOMAD client
+(tests/nomad_fakes.py), then the schema's normalize."""
 import numpy as np
 import pytest
 
 pytest.importorskip("nomad")
 pytest.importorskip("matid")
 from nomad.datamodel import EntryArchive  # noqa: E402
-from nomad.datamodel.results import System  # noqa: E402
 from nomad_fakes import A_SI, CONFIG, MATERIALS, FakeClient  # noqa: E402
-
-requires_run_schema = pytest.mark.skipif(
-    "atoms" not in System.m_def.all_properties,
-    reason="results.System has no atoms: nomad-schema-plugin-run / "
-           "-simulation-workflow not installed")
 
 
 class Logger:
@@ -54,35 +48,34 @@ def test_one_representative_per_cell_source(entries):
     assert rep["n_with_nomad_cell"] == 1 and rep["n_with_matid_cell"] == 1
 
 
-@requires_run_schema
 @pytest.mark.parametrize("mid", sorted(MATERIALS))     # Q: NOMAD cell, R: MatID
-def test_topology_atoms_in_metres(entries, mid):
+def test_stored_cell_in_metres(entries, mid):
+    """The resolved conventional cell is stored in the data section in SI
+    units (metres), fractional positions inside the cell."""
     children, _ = entries
-    d = children[mid].m_to_dict()                         # as stored (SI)
-    top = d["results"]["material"]["topology"][0]
-    atoms = top["atoms"]
-    lv = np.asarray(atoms["lattice_vectors"])
-    np.testing.assert_allclose(lv, np.eye(3) * A_SI * 1e-10, rtol=1e-6, atol=1e-16)
-    pos = np.asarray(atoms["positions"])
-    assert pos.shape == (8, 3) and pos.max() < A_SI * 1e-10      # inside the cell, m
-    assert atoms["labels"] == ["Si"] * 8
-    assert atoms["periodic"] == [True, True, True]
-    # the cell agrees with the atoms; diamond Si: a ~ 5.47 A
-    assert top["cell"]["a"] == pytest.approx(5.47e-10, rel=1e-3)
-    assert top["cell"]["a"] == top["cell"]["b"] == top["cell"]["c"]
-    assert top["cell"]["volume"] == pytest.approx((A_SI * 1e-10) ** 3, rel=1e-6)
-    assert top["n_atoms"] == 8
-    assert top["symmetry"]["space_group_number"] == 227
+    rs = children[mid].m_to_dict()["data"]["resolved_structure"]   # as stored (SI)
+    np.testing.assert_allclose(np.asarray(rs["lattice_vectors"]),
+                               np.eye(3) * A_SI * 1e-10, rtol=1e-6, atol=1e-16)
+    frac = np.asarray(rs["scaled_positions"])
+    assert frac.shape == (8, 3) and frac.min() >= 0 and frac.max() < 1
+    assert rs["labels"] == ["Si"] * 8
+    assert rs["space_group_number"] == 227
+    assert rs["structure_source"] == ("archive" if mid == "Q" else "matid")
+    assert "check_problems" not in rs                    # passed the checks
+    section = children[mid].data.resolved_structure
+    assert section.lattice_vectors.to("angstrom").magnitude[0, 0] == pytest.approx(
+        A_SI, rel=1e-6)
 
 
 @pytest.mark.parametrize("mid", sorted(MATERIALS))
-def test_cell_and_n_elements_without_run_schema_too(entries, mid):
-    """n_elements is derived from elements in nomad 2.x (not stored in the
-    archive JSON, but in the search index)."""
+def test_nothing_is_written_into_results(entries, mid):
+    """A MaterialsEntry keeps out of NOMAD's results section, so it is not
+    listed in NOMAD's calculation and material searches. (NOMAD's own
+    EntryData.normalize, the base of every data section, adds an EMPTY
+    results section; nothing is in it.)"""
     children, _ = entries
-    top = children[mid].results.material.topology[0]
-    assert top.cell.a.to("angstrom").magnitude == pytest.approx(A_SI, rel=1e-6)
-    assert top.n_elements == 1 and children[mid].results.material.n_elements == 1
+    results = children[mid].results
+    assert results is None or results.m_to_dict() == {}
 
 
 def test_figures_logged_and_counted(entries):

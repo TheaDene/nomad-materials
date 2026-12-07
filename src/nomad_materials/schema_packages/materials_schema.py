@@ -1,24 +1,13 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
-from nomad.atomutils import Formula
+"""Schema of the Materials entries. A MaterialsEntry keeps everything in its
+own data section: its normalize never writes into NOMAD's ``results``
+section, so the entries appear only in the Materials app, not in NOMAD's
+calculation or material searches."""
+import numpy as np
 from nomad.datamodel.data import ArchiveSection, Schema
 from nomad.datamodel.metainfo.plot import PlotSection
-from nomad.datamodel.results import (
-    Material,
-    Relation,
-    Results,
-    SymmetryNew,
-    System,
-    WyckoffSet,
-)
+from nomad.datamodel.results import WyckoffSet
 from nomad.metainfo import JSON, MEnum, Quantity, SchemaPackage, SubSection
-
-import numpy as np
-from ase import Atoms as ASEAtoms
-from matid import SymmetryAnalyzer
-
-from nomad.config import config
-from nomad.normalizing.common import cell_from_ase_atoms, nomad_atoms_from_ase_atoms
-from nomad.normalizing.topology import add_system
 
 m_package = SchemaPackage(name='nomad_materials.schema_packages.materials_schema')
 
@@ -96,6 +85,55 @@ class MaterialsWyckoffSet(WyckoffSet):
         type=np.float64, shape=[3],
         description='Representative fractional position: ``coordinates`` '
                     'with the free parameters evaluated, wrapped into [0, 1).')
+
+
+class ResolvedWyckoffSet(ArchiveSection):
+    """One Wyckoff set of the resolved conventional cell."""
+
+    wyckoff_letter = Quantity(type=str)
+    element = Quantity(type=str)
+    indices = Quantity(
+        type=np.int32, shape=['*'],
+        description='Indices of the atoms of this set in the conventional cell.')
+    x = Quantity(type=np.float64, description='Free parameter x (fractional).')
+    y = Quantity(type=np.float64, description='Free parameter y (fractional).')
+    z = Quantity(type=np.float64, description='Free parameter z (fractional).')
+
+
+class ResolvedStructure(ArchiveSection):
+    """The representative's conventional cell, symmetry and Wyckoff sets as
+    the materials pipeline resolved them, all from one source
+    (``structure_source``). Copied, never recomputed; normalize only checks
+    them (``check_problems``)."""
+
+    structure_source = Quantity(
+        type=MEnum('archive', 'matid'),
+        description="'archive': the conventional cell of results.material."
+                    "topology of the representative entry; 'matid': all three "
+                    'computed with MatID from its original structure.')
+    lattice_vectors = Quantity(
+        type=np.float64, shape=[3, 3], unit='meter',
+        description='Lattice vectors of the conventional cell (rows).')
+    labels = Quantity(type=str, shape=['*'], description='Element of every atom.')
+    scaled_positions = Quantity(
+        type=np.float64, shape=['*', 3],
+        description='Fractional positions of the atoms in the conventional cell.')
+    space_group_number = Quantity(type=np.int32)
+    space_group_symbol = Quantity(type=str)
+    crystal_system = Quantity(type=str)
+    bravais_lattice = Quantity(type=str)
+    point_group = Quantity(type=str)
+    hall_number = Quantity(type=np.int32)
+    hall_symbol = Quantity(type=str)
+    prototype_name = Quantity(type=str)
+    prototype_label_aflow = Quantity(type=str)
+    strukturbericht_designation = Quantity(type=str)
+    wyckoff_sets = SubSection(sub_section=ResolvedWyckoffSet.m_def, repeats=True)
+    check_problems = Quantity(
+        type=str, shape=['*'],
+        description='Why the structure failed the checks of normalize (space '
+                    'group range, elements, Wyckoff coverage, composition); '
+                    'empty when it passed.')
 
 
 class MaterialsEntry(PlotSection, Schema):
@@ -351,6 +389,11 @@ class MaterialsEntry(PlotSection, Schema):
         type=JSON, description='Arbitrary JSON describing a representative structure'
     )
 
+    resolved_structure = SubSection(
+        sub_section=ResolvedStructure.m_def,
+        description="The representative's resolved conventional cell, symmetry "
+                    'and Wyckoff sets.')
+
     # Wyckoff sets of the representative conventional cell.
     wyckoff_positions = SubSection(
         sub_section=MaterialsWyckoffSet.m_def,
@@ -364,96 +407,32 @@ class MaterialsEntry(PlotSection, Schema):
     )
 
     def normalize(self, archive, logger):
+        """Only checks the resolved structure (problems into
+        ``resolved_structure.check_problems``, one warning). Writes nothing
+        outside this data section: no results, no symmetry analysis."""
         super().normalize(archive, logger)
-
-        if archive.results is None:
-            archive.results = Results()
-
-        if not archive.results.material:
-            archive.results.material = Material()
-            if self.formula:
-                try:
-                    Formula(self.formula).populate(archive.results.material)
-                except Exception as e:
-                    logger.warning('could not populate material from formula', exc_info=e)
-
-        rs = self.representative_structure
-        if not rs:
+        rs = self.resolved_structure
+        if rs is None:
             return
+        problems = check_resolved_structure(rs, self.formula)
+        rs.check_problems = problems or None
+        if problems:
+            logger.warning(f'{self.material_id}: resolved structure failed the '
+                           'checks: ' + '; '.join(problems))
 
-        # --- build ASE atoms from the representative structure ---
-        try:
-            cell = np.array(rs['lattice_vectors'], dtype=float)            # Angstrom
-            symbols = [a['element'] for a in rs['atomic_positions']]
-            scaled = np.array(
-                [a['fractional'] for a in rs['atomic_positions']], dtype=float
-            )
-            ase_atoms = ASEAtoms(
-                symbols=symbols, scaled_positions=scaled, cell=cell, pbc=True
-            )
-        except Exception as e:
-            logger.warning('could not build representative structure', exc_info=e)
-            return
 
-        conventional = System(
-            method='matid',
-            label='conventional cell',
-            description='The representative conventional cell of the material.',
-            system_relation=Relation(type='root'),
-            n_atoms=len(ase_atoms),
-            cell=cell_from_ase_atoms(ase_atoms),
-        )
-        # the atoms (lattice_vectors, positions in m; labels; periodic) are what
-        # the GUI structure viewer shows. results.System only defines ``atoms``
-        # when nomad-schema-plugin-run and -simulation-workflow are installed.
-        if 'atoms' in System.m_def.all_properties:
-            conventional.atoms = nomad_atoms_from_ase_atoms(ase_atoms)
-        else:
-            logger.warning(
-                'results.material.topology has no atoms: install '
-                'nomad-schema-plugin-run and nomad-schema-plugin-simulation-workflow '
-                'for the structure viewer'
-            )
+def check_resolved_structure(rs: ResolvedStructure, formula) -> list[str]:
+    """materials_db.structure_check on a ResolvedStructure section."""
+    from nomad_materials.data_processing.materials_db.structure_check import (
+        check_structure,
+    )
 
-        # --- register the node and derive its composition ---
-        topology: dict[str, System] = {}
-        add_system(conventional, topology)          # sets system_id, registers as root
-        Formula(''.join(ase_atoms.get_chemical_symbols())).populate(
-            conventional, descriptive_format='hill'
-        )
-
-        # These are not derived from atom positions, but the overview expects them:
-        conventional.structural_type = 'bulk'
-        conventional.dimensionality = '3D'
-        if self.material_id:
-            conventional.material_id = self.material_id
-
-        # --- symmetry sub-section (SymmetryNew) ---
-        try:
-            # NOMAD's configured tolerance (normalize.symmetry_tolerance, 0.1 A),
-            # as for NOMAD's own topology and the pipeline's MatID cells
-            symm = SymmetryAnalyzer(
-                ase_atoms, symmetry_tol=config.normalize.symmetry_tolerance
-            )
-            sym = SymmetryNew()
-            sym.symmetry_method = 'MatID'
-            sym.space_group_number = int(symm.get_space_group_number())
-            sym.space_group_symbol = symm.get_space_group_international_short()
-            sym.hall_number = int(symm.get_hall_number())
-            sym.hall_symbol = symm.get_hall_symbol()
-            sym.point_group = symm.get_point_group()
-            sym.crystal_system = symm.get_crystal_system()
-            sym.bravais_lattice = symm.get_bravais_lattice()
-            try:
-                sym.origin_shift = symm._get_spglib_origin_shift()
-                sym.transformation_matrix = symm._get_spglib_transformation_matrix()
-            except Exception:
-                pass
-            conventional.symmetry = sym
-        except Exception as e:
-            logger.warning('could not analyze symmetry', exc_info=e)
-
-        archive.results.material.topology = list(topology.values())
+    cell = (rs.lattice_vectors.to('angstrom').magnitude
+            if rs.lattice_vectors is not None else None)
+    sets = [{'wyckoff_letter': w.wyckoff_letter, 'element': w.element,
+             'indices': list(w.indices) if w.indices is not None else []}
+            for w in rs.wyckoff_sets]
+    return check_structure(rs.labels, cell, rs.space_group_number, sets, formula)
 
 
 m_package.__init_metainfo__()

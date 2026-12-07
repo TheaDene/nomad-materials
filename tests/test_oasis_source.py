@@ -81,8 +81,13 @@ def nomad(monkeypatch, tmp_path):
             total=len(ids), next_page_after_value=page[-1] if more else None))
 
     class Files:
+        """Upload files that can only be read: any other method fails."""
+
         def __init__(self, uid):
             self.uid = uid
+
+        def __getattr__(self, name):
+            raise AssertionError(f'upload files {self.uid}: {name} is not reading')
 
         def read_archive(self, eid):
             calls.read_cwd.append(os.getcwd())
@@ -206,3 +211,43 @@ def test_figure_links_follow_the_entry_url_template():
     assert _entry_url_of("https://x.org/gui/v2/apps/materials/{entry_id}")("E1") \
         == "https://x.org/gui/v2/apps/materials/E1"
     assert _entry_url_of("") is None
+
+
+def test_the_installation_is_only_read(nomad, tmp_path, monkeypatch):
+    """The pipeline over NOMAD's own entries never writes to an upload, an
+    entry or upload files: every write method fails, the fake upload files
+    allow nothing but reading."""
+    import nomad.files
+    import nomad.processing
+
+    from nomad_materials.data_processing.materials_db import mbtr as M
+    from nomad_materials.data_processing.materials_db.layout import MaterialsRoot
+    from nomad_materials.data_processing.materials_db.pipeline import process_materials
+
+    writes = []
+
+    def forbidden(name):
+        def write(*a, **k):
+            writes.append(name)
+            raise AssertionError(f'write to the source: {name}')
+        return write
+
+    for cls, names in (
+            (nomad.processing.Upload, ('save', 'delete', 'modify', 'update',
+                                       'process_upload', 'delete_upload',
+                                       'publish_upload', 'edit_upload_metadata')),
+            (nomad.processing.Entry, ('save', 'delete', 'modify', 'update')),
+            (nomad.files.StagingUploadFiles, ('add_rawfiles', 'delete_rawfiles',
+                                              'write_archive', 'delete'))):
+        for name in names:
+            if hasattr(cls, name):
+                monkeypatch.setattr(cls, name, forbidden(f'{cls.__name__}.{name}'))
+    monkeypatch.setattr(M, 'dscribe_version', lambda: 'test')
+    from nomad_fakes import FakeCalc
+
+    report = process_materials(NomadInternalSource(), ['mA', 'mB'],
+                               MaterialsRoot(tmp_path / 'stores'), work=tmp_path / 'w',
+                               make_calc=FakeCalc, log=lambda m: None,
+                               warn=lambda m: None)
+    assert writes == []
+    assert report['n_entries_fetched'] == 5      # asked for (e4 has no archive)

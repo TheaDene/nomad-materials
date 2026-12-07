@@ -476,3 +476,88 @@ def test_entries_nomad_failed_to_process_are_failures(env, tmp_path):
     result = json.loads(rd.result_file.read_text())
     assert result['output']['n_failed_entries'] == 1
     assert result['processing']['n_failed_entries'] == 1
+
+
+def test_structure_check_problems_are_counted_not_failures(env, tmp_path, monkeypatch):
+    """An entry whose resolved structure fails normalize's checks is built
+    and uploaded; result.json counts it with its reasons."""
+    from nomad_materials.data_processing.materials_db import entries as E
+
+    real = E.resolved_structure
+
+    def broken_for_r(record):
+        rs = real(record)
+        if record['material_id'] == 'R':
+            rs.check_problems = ['space group number 0 not in 1..230']
+        return rs
+
+    monkeypatch.setattr(E, 'resolved_structure', broken_for_r)
+    env(tmp_path)
+    out = run_all(tmp_path)
+    assert out.n_entries == 2 and out.n_failures == 0
+    checks = json.loads(run_dir(tmp_path).result_file.read_text())['structure_checks']
+    assert checks == {
+        'n_entries_with_problems': 1,
+        'by_reason': {'space group number': 1},
+        'entries': {'R': ['space group number 0 not in 1..230']},
+    }
+
+
+def test_the_source_folder_is_never_written(env, tmp_path, monkeypatch):
+    """A whole run reads a local download folder that is write-protected and
+    leaves every file of it as it was (only the run directory, the stores
+    and the run's own upload are written)."""
+    import hashlib
+    import os
+    import stat
+
+    from nomad_fakes import FakeClient
+
+    from nomad_materials.data_processing.materials_db.download import download
+    from nomad_materials.data_processing.materials_db.local_source import (
+        LocalArchiveSource,
+        prune,
+    )
+
+    class API(FakeClient):
+        def fetch_archives(self, ids, required=None, **_):
+            return [
+                {'entry_id': h['entry_id'], 'archive': prune(h['archive'], required)}
+                for h in super().fetch_archives(ids)
+            ]
+
+    source = tmp_path / 'source'
+    download(
+        API(),
+        source,
+        ['Q', 'R'],
+        max_per_material=5,
+        api='https://fake/api',
+        log=lambda m: None,
+    )
+
+    def snapshot():
+        return {
+            str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(source.rglob('*'))
+            if p.is_file()
+        }
+
+    before = snapshot()
+    paths = [source, *source.rglob('*')]
+    for p in paths:
+        p.chmod(p.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    try:
+        uploads = env(tmp_path)
+        monkeypatch.setattr(
+            A, 'make_client', lambda ro, cfg, ep: LocalArchiveSource(source)
+        )
+        out = run_all(tmp_path)
+    finally:
+        for p in paths:
+            p.chmod(p.stat().st_mode | stat.S_IWUSR)
+    assert out.n_entries == 2
+    assert snapshot() == before
+    assert not any(p.name.startswith('.') for p in source.rglob('*'))  # no tmp files
+    assert uploads.created == [upload_id_of(RUN)] == uploads.processed
+    assert os.access(source, os.R_OK)

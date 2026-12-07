@@ -19,6 +19,8 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
+
 from nomad_materials.parsers import _builder as Builder
 
 from .layout import MaterialsRoot, MaterialsSettings
@@ -55,6 +57,52 @@ def wyckoff_positions(wyckoff_sets) -> list[dict]:
         site['label'] = f"{n}{ws.get('wyckoff_letter') or '?'}"
         out.append(site)
     return out
+
+
+RESOLVED_SYMMETRY_FIELDS = (
+    'space_group_number', 'space_group_symbol', 'crystal_system', 'bravais_lattice',
+    'point_group', 'hall_number', 'hall_symbol', 'prototype_name',
+    'prototype_label_aflow', 'strukturbericht_designation')
+
+
+def resolved_structure(record: dict):
+    """The record's resolved structure (record["structure"], step 4) as a
+    ResolvedStructure section, checked (check_problems), or None for records
+    without one (before RECORD_VERSION 5). Cell from Angstrom to metres."""
+    from nomad.units import ureg
+
+    from nomad_materials.schema_packages.materials_schema import (
+        ResolvedStructure,
+        ResolvedWyckoffSet,
+    )
+
+    from .structure_check import check_structure
+
+    s = record.get('structure') or {}
+    if not s.get('structure_source') or not s.get('symmetry'):
+        return None
+    sym = s['symmetry']
+    rs = ResolvedStructure(
+        structure_source=s['structure_source'],
+        lattice_vectors=np.asarray(s['cell'], dtype=float) * ureg.angstrom,
+        labels=list(s['symbols']),
+        scaled_positions=np.asarray(s['frac'], dtype=float))
+    for key in RESOLVED_SYMMETRY_FIELDS:
+        if sym.get(key) is not None:
+            setattr(rs, key, sym[key])
+    for ws in s.get('wyckoff_sets') or []:
+        w = ResolvedWyckoffSet(wyckoff_letter=ws.get('wyckoff_letter'),
+                               element=ws.get('element'),
+                               indices=list(ws.get('indices') or []))
+        for k in ('x', 'y', 'z'):
+            if ws.get(k) is not None:
+                setattr(w, k, float(ws[k]))
+        rs.wyckoff_sets.append(w)
+    formula = record.get('formula')
+    rs.check_problems = check_structure(
+        s['symbols'], s['cell'], sym.get('space_group_number'),
+        s.get('wyckoff_sets') or [], formula) or None
+    return rs
 
 
 def closest_material_label(record: dict | None, similarity) -> str | None:
@@ -141,8 +189,13 @@ class EntryBuilder:
         # kNN -> summary scalars + the neighbour table
         self._add_knn(materials, augment, knn_meta or {})
 
-        # the JSON the schema's normalize turns into the conventional cell
         materials.representative_structure = record['representative_structure']
+        # the representative's structure as resolved from one source (archive
+        # topology or MatID): normalize copies it into results.material,
+        # nothing is recomputed there (records before RECORD_VERSION 5 have none)
+        resolved = resolved_structure(record)
+        if resolved is not None:
+            materials.resolved_structure = resolved
 
         # symmetry summary (None-safe)
         if sym_block:
@@ -173,11 +226,9 @@ class EntryBuilder:
         materials.description = self._describe(
             mid, materials.n_entries, rep_id, sym_block)
 
-        # The schema's own normalize() then creates archive.results.material
-        # (from materials.formula) and builds the conventional-cell topology
-        # from representative_structure -- it runs later in the lifecycle,
-        # where archive.results actually exists, so the parser deliberately
-        # does not touch archive.results here.
+        # Everything goes into this data section only; the schema's normalize
+        # checks resolved_structure again and writes nothing into
+        # archive.results (the entries stay out of NOMAD's own searches).
         archive.data = materials
 
     # --------------------------------------------------------------------- #

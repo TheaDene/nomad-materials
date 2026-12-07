@@ -1,6 +1,5 @@
 """Grouping by the queried material_id, the material-id check (archive vs
 index), and NOMAD's bulk material_id reproduced with the MatID chain."""
-import json
 
 import numpy as np
 import pytest

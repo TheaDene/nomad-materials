@@ -84,5 +84,6 @@ def test_run_materials_equals_parser(tmp_path):
     def strip(d):        # build times differ between the two runs
         return json.loads(json.dumps(d, default=str),
                           object_hook=lambda o: {k: v for k, v in o.items()
-                                                 if "built" not in k})
+                                                 if "built" not in k
+                                                 and k != "augmented_at"})
     assert strip(_data(direct)) == strip(_data(by_parser))

@@ -443,8 +443,16 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
         {"material_id": m, "entry_id": None, "stage": "entries",
          "reason": "record missing in the store"}
         for m in result["no_record"] if m in had_record])
-    write_json(run.entries_done(i), {"built": result["built"],
-                                     "no_record": result["no_record"]})
+    # the checks normalize applies again (structure_check): counted in
+    # result.json, not failures
+    checks = {}
+    for m in result["built"]:
+        rs = archives[m].data.resolved_structure
+        checks[m] = (list(rs.check_problems or []) if rs is not None
+                     else ["no resolved structure"])
+    write_json(run.entries_done(i), {
+        "built": result["built"], "no_record": result["no_record"],
+        "check_problems": {m: p for m, p in checks.items() if p}})
     _timed(run, "build_entries_chunk", i, timer, t0)
     log.info("entries written", run_id=run.run_id, chunk=i,
              n_built=len(result["built"]), n_no_record=len(result["no_record"]))
@@ -550,9 +558,23 @@ def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
                                                   for b in built)),
         n_failed_entries=len(failed_entries),
         n_failures=len(failures), failures_file=str(run.all_failures))
+    from nomad_materials.data_processing.materials_db.structure_check import (
+        problem_category,
+    )
+
+    problems = {m: p for b in built for m, p in (b.get("check_problems") or {}).items()}
+    by_reason: dict = {}
+    for p in problems.values():
+        for reason in {problem_category(x) for x in p}:
+            by_reason[reason] = by_reason.get(reason, 0) + 1
     write_json(run.result_file, {
         "output": output.model_dump(), "activity_seconds": timing,
         "processing": proc,
+        # entries whose resolved structure fails normalize's checks: built
+        # and uploaded (normalize warns), not failures
+        "structure_checks": {"n_entries_with_problems": len(problems),
+                             "by_reason": dict(sorted(by_reason.items())),
+                             "entries": dict(sorted(problems.items()))},
         "symmetry_disagreements": sum(len(c.get("symmetry_disagreements") or [])
                                       for c in computed)})
     log.info("materials run finished", **output.model_dump(),

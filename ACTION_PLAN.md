@@ -1,7 +1,22 @@
 # Replacing the materials parser by a NOMAD Action
 
-Status 2026-12-04: steps 1–5 committed (branch `materials-action`); step 6
-implemented, not committed, waiting for review. Steps 7–11 open.
+Status 2026-12-07: steps 1–6 committed (branch `materials-action`, step 6 =
+a939565); step 7 done (in step 5); step 8 reworked after review (data
+section only), not committed, waiting for review. Steps 9–11 open.
+
+## Invariants
+
+- A MaterialsEntry writes only into its own data section; nothing into
+  `results.*`.
+- Source entries, archives and uploads are read-only.
+- MaterialsEntries appear only in the materials app (the Entries app
+  excepted, by design; the ELN app: see "Before production").
+- `normalize` never fetches or computes (no MatID, no spglib).
+
+## Scope
+
+Until the si1k comparison (step 10) passes: no new behaviour changes. New
+ideas go to "Before production".
 
 ## Approach
 
@@ -426,7 +441,7 @@ action_artifacts_dir()/materials/
      (earlier: 5–30 min each), so about 1.5–2.5 h. si10k and alexandria
      later.
 
-6. **Workflow** (done 2026-12-04, not committed, waiting for review).
+6. **Workflow** (done, committed a939565).
    `actions/materials/workflows.py`.
    - `prepare_run` first (with default timeouts); it returns the run size,
      where a resumed run goes on, and the deployment's scheduling options
@@ -507,22 +522,83 @@ action_artifacts_dir()/materials/
      workflow fails the run (checked: without the guard it hangs). Every
      workflow has a 120 s limit in the tests.
 
-7. **Upload per run.** `create_upload` runs once per run: the upload_id is
-   stored in `upload.json` right after creation and reused on retry/resume.
-   *Replacing a previous run's upload (note, not implemented):* a run may
-   name `replaces_upload_id`. Delete the old upload only after the new one
-   is fully processed, and only if every material it holds is in the new one;
+7. **Upload per run** (done: `create_upload`, step 5). The upload is
+   created once per run: its id is fixed by the run id (`upload_id_of`) and
+   written to `upload.json` before the upload exists, so a retry or resume
+   finds it (tested: also after a crash between the two). Left, by design
+   not implemented: *replacing a previous run's upload* — a run may name
+   `replaces_upload_id`; delete the old upload only after the new one is
+   fully processed, and only if every material it holds is in the new one;
    otherwise the neighbor links of the remaining entries (entry locations
    store) must be rebuilt first, or they point at deleted entries.
 
-8. **`MaterialsEntry.normalize` only copies and validates** (the RESOLVED
-   symmetry of step 4, never a record's own; see 10a). Today it runs
-   MatID's `SymmetryAnalyzer` on the representative structure. Instead
-   `build_entries` writes the cell, symmetry, Wyckoff sets and
-   `structure_source` (archive/matid) of step 4 into the archive, and
-   `normalize` copies them into `results` and checks them (e.g. space group
-   number range, cell volume > 0, atoms match the formula); it never runs
-   MatID, fetches or computes. Reprocessing must be cheap.
+8. **The MaterialsEntry keeps everything in its own data section**
+   (reworked 2026-12-07 after review; not committed, waiting for review).
+   - `build_entries` writes `resolved_structure` (section
+     `ResolvedStructure`): `structure_source` (archive / matid), conventional
+     cell `lattice_vectors` (stored in SI, metres; tested), `labels`,
+     `scaled_positions`, space group number/symbol, crystal system, Bravais
+     lattice, point group, Hall, prototype name/AFLOW label,
+     Strukturbericht, `wyckoff_sets` (`ResolvedWyckoffSet`), and
+     `check_problems`.
+   - `normalize` writes nothing outside the data section: no `results.*`
+     (no topology, no material_id, no formula), no symmetry analysis (`matid`
+     no longer imported by the schema; tests fail on any MatID or spglib
+     call). It only checks `resolved_structure`
+     (`materials_db/structure_check.py`: space group in 1..230, known
+     elements, Wyckoff indices inside the cell and of their set's element,
+     every atom in exactly one Wyckoff set, composition = formula, cell not
+     degenerate) and records the problems in `check_problems` with one
+     warning. `build_entries_chunk` applies the same checks, and
+     `finalize_run` counts them in result.json (`structure_checks`: number,
+     by reason, entries) — not as failures.
+   - NOMAD itself: `EntryData.normalize` (the base of every data section)
+     adds an EMPTY `results` section, and NOMAD's results normalizer an
+     empty `results.properties`; nothing else (checked by running our
+     *.archive.json through NOMAD's own `nomad.client.parse` +
+     `normalize_all`, no services). Metadata: `entry_type =
+     MaterialsEntry`, `entry_name` = the file name.
+   - The parser-made MaterialsEntries already in the Oasis were normalized
+     by the committed code, which wrote `results.material` itself (formula,
+     elements, composition, a topology with MatID symmetry; no
+     `results.material.material_id`): they show up in NOMAD's element and
+     formula searches until they are rebuilt. NOMAD added nothing of its
+     own there either.
+   - Which NOMAD apps list a MaterialsEntry now (installed config): `entries`
+     (all entries: yes), `calculations` (needs
+     `results.method.simulation.program_name`: no, before and now), `eln`
+     (`quantities` contains `data`: **yes**, every entry with a data
+     section), our `materials` app (yes). There is no separate materials
+     index in NOMAD 2.0.1; its material searches use `results.material.*`,
+     which our entries no longer have. Keeping them out of `entries` and
+     `eln` cannot be done from the entry: app configuration only has
+     positive `filters_locked`. Options (not implemented): override the
+     `eln` app's `filters_locked` in nomad.yaml to the ELN definitions in
+     use, or hide/exclude `entries`/`eln` in the Oasis's `ui.apps`.
+   - **The Materials app reads `results.material`** (formula column
+     `results.material.chemical_formula_iupac`, periodic-table filter and
+     widget on `results.material.elements`): with nothing in results these
+     stay empty. To switch to the data section (`data.formula`,
+     `data.elements` of MaterialsEntry) and check against a running Oasis
+     (step 9/10): whether NOMAD's periodic-table menu works on a plugin
+     quantity is open.
+   - Source entries, archives and uploads are only read (audit: the API
+     client sends only search/archive queries; the Oasis source only
+     searches and reads archives; the local source only reads files). The
+     action writes its run directory, the shared stores and its own upload.
+     Symmetry MatID computes for a source entry ends up only in the records
+     (stores), the run directory and the MaterialsEntry. Tested: a whole run
+     over a write-protected local download folder (every file unchanged), and
+     the pipeline over the Oasis source with every NOMAD write method
+     (Upload, Entry, StagingUploadFiles) and every non-read method of the
+     upload files failing.
+   - The data section's own summary (`space_group`, `crystal_system`, …,
+     `representative_structure`, `wyckoff_positions`) still comes from the
+     record's own symmetry (`symmetry_engine`) until step 10a.
+   - Tests: `tests/schema_packages/test_materials_schema_normalize.py`,
+     `tests/test_topology_atoms.py` (SI units of the stored cell, nothing in
+     results), `tests/actions/test_activities.py` (check problems counted,
+     source folder never written), `tests/test_oasis_source.py` (only read).
 
 9. **Configuration.** The Oasis source must not read the action's own
    entries as source entries: `oasis_source.EXCLUDED_PARSERS` only knows
@@ -542,6 +618,11 @@ action_artifacts_dir()/materials/
       activities: batching, continue_as_new, polling, failures.
     - Structure source: conventional cell complete → archive values;
       otherwise the original → all MatID; neither → failure; never mixed.
+    - For step 10a: per material, the summary fields from the record's own
+      symmetry (`symmetry_engine`: space group, crystal system, Bravais
+      lattice, Wyckoff letters) against the resolved symmetry
+      (`resolved_structure`): number of disagreements, by field and by
+      structure_source, with examples.
     - End-to-end si1k in the local Oasis vs the parser, per structure source:
       `matid` entries must be identical to the parser's; for `archive`
       entries the space-group agreement with MatID is reported as a
@@ -558,6 +639,25 @@ action_artifacts_dir()/materials/
     `parsers/` (whatever is still used moves to `materials_db`), nomad.yaml
     option, parser tests; reprocess the old `*.materials.json` uploads.
 
+## Services for the Oasis tests and step 10
+
+From `nomad-distro-dev` (its `docker-compose.yaml` and poe tasks):
+
+| service | needed for | start |
+|---|---|---|
+| MongoDB (27017) | Oasis tests (`tests/test_processing_oasis.py`), step 10 | `docker compose up -d mongo` |
+| Elasticsearch (9200) | Oasis tests, step 10 | `docker compose up -d elastic` |
+| Temporal (7233, UI 8080) | step 10 (actions, upload processing) | `docker compose up -d temporal` |
+| NOMAD app + internal worker | step 10 (API/GUI; upload processing) | `uv run poe start` (`nomad admin run appworker --dev`: both) |
+| CPU worker | step 10 (the action's activities) | `uv run poe cpuworker` (`nomad admin run action-cpu-worker`) |
+
+All three containers at once: `uv run poe docker` (`docker compose up -d`).
+The Oasis tests need only MongoDB and Elasticsearch (they skip otherwise);
+`venv_nomad_mat/bin/python -m pytest tests/test_processing_oasis.py`.
+The workers must run with nomad-materials installed (reinstall after
+pulling: the action's entry point) and with the nomad.yaml that has the
+action's options.
+
 ## Before production (not now)
 
 Extrapolate from si1k to all chemistries (~4.3M materials) before the first
@@ -569,6 +669,10 @@ production run:
   records, neighbor lists and entry locations;
 - `sparse_dot_topn` kNN time against N (blocked, `knn_cost.py` estimate
   from Σ df² plus a timing run), and the memory per block.
+- **App visibility:** NOMAD's ELN app (`quantities` contains `data`)
+  lists every MaterialsEntry; app filters can only require values, not
+  exclude them. Discuss with the NOMAD team (Oasis configuration left
+  unchanged for now).
 - **Packaging:** `src/nomad_materials/data_processing/` holds ~7.9 GB of
   research scripts and data next to the pipeline (`materials_db/`). Before
   any release move them out of `src/`, or exclude them from the wheel and
