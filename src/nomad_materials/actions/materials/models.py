@@ -12,6 +12,7 @@ every later activity gets only ``run_id`` (and ``chunk_index``). The
 workflow continues as new with ``resume_run_id`` only; ``prepare_run`` then
 reads from the run directory where to continue (``PrepareRunOutput``).
 """
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -19,6 +20,30 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 MaterialId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 # a run_id names a directory: no path separators or dots
 RunId = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
+
+# NOMAD material_ids (and pasted tokens) use these characters only
+MATERIAL_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+# separators between pasted ids: commas and any whitespace (spaces, tabs,
+# newlines)
+ID_SEPARATORS = re.compile(r'[,\s]+')
+
+
+def parse_material_ids_text(text: str) -> list[str]:
+    """Ids pasted as one text, separated by commas, spaces or newlines:
+    split, stripped, blanks dropped, duplicates dropped (first one kept, in
+    order). A token that is not a material id (e.g. with quotes or brackets
+    from a pasted JSON list) is an error, not silently passed on."""
+    ids = list(dict.fromkeys(t for t in ID_SEPARATORS.split(text or '') if t))
+    bad = [t for t in ids if not MATERIAL_ID_RE.match(t)]
+    if bad:
+        shown = ', '.join(repr(t) for t in bad[:5])
+        more = f' (and {len(bad) - 5} more)' if len(bad) > 5 else ''
+        raise ValueError(
+            f'material_ids_text: not material ids: {shown}{more}. Separate the '
+            'ids by commas, spaces or newlines, without quotes or brackets.')
+    if not ids:
+        raise ValueError('material_ids_text holds no material ids')
+    return ids
 
 # Phases of a run, in order. Only 'materials' (fetch + compute) and 'entries'
 # loop over chunks and can continue as new in the middle.
@@ -43,8 +68,23 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
 
     material_ids: list[MaterialId] = Field(
         default_factory=list,
-        description='NOMAD material_ids to build Materials entries for. '
-                    'Required unless resume_run_id is given.',
+        description='NOMAD material_ids to build Materials entries for, one '
+                    'per item. Give the ids either here or in '
+                    'material_ids_text (not both); required unless '
+                    'resume_run_id is given.',
+    )
+    # a plain string (empty = not given): an optional str would become
+    # anyOf [string, null] in the JSON schema, which RJSF renders as a type
+    # chooser instead of the text area
+    material_ids_text: str = Field(
+        '',
+        description='The same ids pasted as one text, separated by commas, '
+                    'spaces or newlines (duplicates are dropped, order kept). '
+                    'Use instead of material_ids, not together with it.',
+        # a multi-line text field in NOMAD's action form (RJSF uiSchema,
+        # extracted from the JSON schema by the GUI)
+        json_schema_extra={'uiSchema': {'ui:widget': 'textarea',
+                                        'ui:options': {'rows': 8}}},
     )
     max_per_material: int = Field(
         200, ge=0,
@@ -79,8 +119,20 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
     )
     @model_validator(mode='after')
     def _ids_or_resume(self):
+        """Exactly one id source (material_ids or material_ids_text), unless
+        resuming. Pasted ids are moved into material_ids and the text is
+        cleared, so everything downstream (to_config, config.json, config
+        hash, continue-as-new) sees material_ids only."""
+        if self.material_ids_text.strip():
+            if self.material_ids:
+                raise ValueError(
+                    'give the material ids either in material_ids or in '
+                    'material_ids_text, not in both')
+            self.material_ids = parse_material_ids_text(self.material_ids_text)
+        self.material_ids_text = ''
         if not self.material_ids and not self.resume_run_id:
-            raise ValueError('material_ids is required unless resume_run_id is given')
+            raise ValueError('material_ids (or material_ids_text) is required '
+                             'unless resume_run_id is given')
         return self
 
     def to_config(self) -> dict:

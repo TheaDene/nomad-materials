@@ -1,23 +1,28 @@
 # Replacing the materials parser by a NOMAD Action
 
-Status 2026-12-07: steps 1–8 committed (branch `materials-action`, step 8 =
-2285e1a); step 9 done, not committed, waiting for review; step 10 stage 1
-(smoke test, 20 si1k materials) passed; the full si1k comparison, 10a and 11
-open.
+Status 2026-12-07: steps 1–9 committed (branch `materials-action`, step 9 =
+facbf18); step 10 stage 1
+(smoke test, 20 si1k materials) passed; step 9b (Material card) implemented,
+not committed, waiting for the GUI check; step 9c (pasted ids in the form)
+implemented, not committed; the full si1k comparison, 10a and 11 open.
 
 ## Invariants
 
 - A MaterialsEntry writes only into its own data section, plus
-  `results.material.elements` (for the periodic-table filter); nothing else
-  in `results.*` (decision 2026-12-07: a narrow, documented exception,
-  because NOMAD 2.0.1 indexes no list-valued plugin quantity; step 9). The
-  search index derives `n_elements` and `elements_exclusive` from it and
-  shows `structural_type`'s default "not processed"; the entry writes none
-  of them.
+  `results.material.elements` (for the periodic-table filter) and one
+  topology node (`results.material.topology[0]`) for NOMAD's Material card;
+  never `material_id`, `results.method` or material-level symmetry/formulas
+  (decisions 2026-12-07; step 9: NOMAD 2.0.1 indexes no list-valued plugin
+  quantity, and its Material card reads only results). The search index
+  derives `n_elements` and `elements_exclusive` from the elements and shows
+  `structural_type`'s default "not processed"; the entry writes none of
+  them.
 - Source entries, archives and uploads are read-only.
 - MaterialsEntries appear only in the materials app (the Entries app
   excepted, by design; the ELN app: see "Before production").
-- `normalize` never fetches or computes (no MatID, no spglib).
+- `normalize` never fetches or computes (no MatID, no spglib, no geometry):
+  everything it writes into results is computed by the pipeline and stored
+  in `data.resolved_structure` first.
 
 ## Scope
 
@@ -607,7 +612,7 @@ action_artifacts_dir()/materials/
      results), `tests/actions/test_activities.py` (check problems counted,
      source folder never written), `tests/test_oasis_source.py` (only read).
 
-9. **Configuration** (done 2026-12-07, not committed, waiting for review).
+9. **Configuration** (done 2026-12-07, committed facbf18).
    - Materials app (`apps/__init__.py`): the formula column and the
      formula filter read `data.reduced_formula` (new: reduced, IUPAC order
      as NOMAD's `chemical_formula_iupac`, e.g. `Si`, `SiC`; written by
@@ -659,6 +664,69 @@ action_artifacts_dir()/materials/
      action does (archive.json files, NOMAD's own parser) and searches them.
    - Backup of the Oasis config before step 9:
      `nomad-FAIR/nomad.yaml.before-step9`.
+
+9b. **NOMAD's Material card** (2026-12-07, not committed, waiting for the
+    GUI check). The served GUI (`nomad-FAIR/run/gui`, nomad-gui build of
+    2026-06-10) shows its "Material" card (topology tree, 3D viewer, tabs
+    Composition / Cell / Symmetry; `MaterialViewer`) only for entries with
+    `results.material.topology`, and reads nothing else; plugins cannot
+    register overview layouts in 2.0.1 (`nomad/layouts/registry.py`:
+    "deliberately internal today"). Decision: one topology node.
+    - `build_entries` (`entries.topology_node_values`) stores in
+      `data.resolved_structure`: cartesian `positions` (scaled positions x
+      cell) and the cell in metres, `species` (atomic numbers), `labels`,
+      `a, b, c, alpha, beta, gamma, volume` (no densities),
+      `chemical_formula_hill` (cell, Si8), `chemical_formula_iupac`
+      (reduced, Si), `n_atoms`.
+    - `normalize` (`copy_topology_node`) copies them into ONE node:
+      `system_id "results/material/topology/0"`, `label "conventional
+      cell"`, `structural_type "bulk"`, `atoms` (positions, lattice_vectors,
+      `periodic [true, true, true]`, species, labels), `symmetry` (what
+      `resolved_structure` has of space group number/symbol, crystal system,
+      Bravais lattice, point group, Hall number/symbol, prototype name, AFLOW
+      label, Strukturbericht), `cell`, formulas and `n_atoms`. A value
+      NOMAD's definition refuses (e.g. a `prototype_name` outside its enum)
+      is left out with a warning. Entries built before (no `positions`) get
+      no node. Nothing at material level besides `elements`.
+    - Tests: results holds exactly these fields; positions and cell in
+      metres (angles in radians in NOMAD); node symmetry = resolved
+      structure; nothing is computed (inconsistent stored values are copied
+      as they are); no material_id/method; NOMAD's full processing adds
+      nothing to the stored archive; the Calculations app's locked filter
+      finds none of the entries, the Materials app's finds all.
+    - The parser-era entries had the same card from a node whose symmetry
+      MatID computed during normalize; the node now shows the resolved
+      symmetry (archive or MatID, step 4).
+
+9c. **Form: pasted ids** (2026-12-07, not committed, waiting for the GUI
+    check). `material_ids_text` (models.py): ids pasted as one text,
+    separated by commas, spaces or newlines; split, stripped, blanks and
+    duplicates dropped (order kept); a token that is not a material id
+    (quotes, brackets, semicolons) is a validation error. The validator moves
+    them into `material_ids` and clears the text, so `to_config`,
+    config.json, the config hash and continue-as-new see `material_ids` only
+    (pipeline unchanged). Exactly one id source, also when resuming:
+    `material_ids` and `material_ids_text` together are refused. Shown as a
+    multi-line field: `json_schema_extra={'uiSchema': {'ui:widget':
+    'textarea'}}`, which the GUI's `extractUiSchema` hands to RJSF; a plain
+    string (default '') because an optional string becomes `anyOf`, which
+    RJSF shows as a type chooser.
+    - **`materials_file` (asset upload): not implemented.** NOMAD 2.0.1's
+      backend supports `ActionAssetRef` inputs for actions started from the
+      GUI form (`a_start` consumes staged assets; `open_action_asset`), and
+      nomad-gui has the upload widget since `6a344960` (2026-06-04, in tags
+      v2.0.0 and v2.0.1). But the GUI this Oasis serves is an older build
+      (`nomad-FAIR/run/gui`, prepared 2026-06-10, no `actions/assets/upload`
+      call, no `_nomad_type`): its form would send the file as an RJSF
+      data URL, not an asset ref. NOMAD keeps serving that copy because the
+      installed `nomad_gui` 2.0.1 package lacks its `static/` folder (its
+      RECORD lists 492 files there), so the copy cannot be refreshed. To
+      decide: reinstall `nomad_gui` 2.0.1 and re-prepare `run/gui` (remove
+      `run/gui.prepare.stamp`), then implement `materials_file`.
+    - Tests: `tests/actions/test_materials_action.py` (mixed separators,
+      blanks, duplicates, same config as a list, Temporal round trip, both
+      sources refused, bad tokens, NOMAD's `validate_action_arg`, the form
+      schema carries the textarea hint and no `anyOf`).
 
 10. **Tests.**
     - **Stage 1, smoke test (2026-12-07, run `99b4f4a7-…`, upload
@@ -744,6 +812,13 @@ production run:
   records, neighbor lists and entry locations;
 - `sparse_dot_topn` kNN time against N (blocked, `knn_cost.py` estimate
   from Σ df² plus a timing run), and the memory per block.
+- **Served GUI:** this Oasis serves a stale nomad-gui build (`run/gui`,
+  2026-06-10) because the installed `nomad_gui` 2.0.1 package has no
+  `static/` folder; production must serve the GUI of the installed release
+  (step 9c: asset uploads need it).
+- **Overview layouts:** ask the NOMAD team for plugin-defined overview
+  layouts, or a Material card that can read a path in the data section;
+  then the topology node in results (step 9b) could go.
 - **App visibility:** NOMAD's ELN app (`quantities` contains `data`)
   lists every MaterialsEntry; app filters can only require values, not
   exclude them. Discuss with the NOMAD team (Oasis configuration left

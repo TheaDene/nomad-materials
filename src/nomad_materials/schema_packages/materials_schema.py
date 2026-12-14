@@ -1,10 +1,13 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
 """Schema of the Materials entries. A MaterialsEntry keeps everything in its
-own data section. The one, documented exception (ACTION_PLAN.md,
-Invariants): normalize copies the data section's elements into
-``results.material.elements``, for the Materials app's periodic-table filter
-(NOMAD 2.0.1 does not index list-valued plugin quantities). Nothing else goes
-into ``results``."""
+own data section. The documented exceptions (ACTION_PLAN.md, Invariants):
+normalize copies the data section's elements into
+``results.material.elements`` (the Materials app's periodic-table filter;
+NOMAD 2.0.1 does not index list-valued plugin quantities) and the resolved
+structure into one topology node, ``results.material.topology[0]`` (NOMAD's
+Material card: 3D viewer, Composition, Cell and Symmetry tabs, which read
+only results). Never material_id, results.method or material-level symmetry
+or formulas. Everything is computed by the pipeline; normalize only copies."""
 import numpy as np
 from nomad.datamodel.data import ArchiveSection, Schema
 from nomad.datamodel.metainfo.plot import PlotSection
@@ -120,6 +123,24 @@ class ResolvedStructure(ArchiveSection):
     scaled_positions = Quantity(
         type=np.float64, shape=['*', 3],
         description='Fractional positions of the atoms in the conventional cell.')
+    positions = Quantity(
+        type=np.float64, shape=['*', 3], unit='meter',
+        description='Cartesian positions of the atoms (scaled positions x '
+                    'lattice vectors).')
+    species = Quantity(
+        type=np.int32, shape=['*'], description='Atomic number of every atom.')
+    n_atoms = Quantity(type=np.int32, description='Number of atoms in the cell.')
+    chemical_formula_hill = Quantity(
+        type=str, description='Formula of the cell, Hill order, not reduced (Si8).')
+    chemical_formula_iupac = Quantity(
+        type=str, description='Reduced formula, IUPAC order (Si, SiC).')
+    a = Quantity(type=np.float64, unit='meter', description='Cell length a.')
+    b = Quantity(type=np.float64, unit='meter', description='Cell length b.')
+    c = Quantity(type=np.float64, unit='meter', description='Cell length c.')
+    alpha = Quantity(type=np.float64, unit='degree', description='Angle b-c.')
+    beta = Quantity(type=np.float64, unit='degree', description='Angle a-c.')
+    gamma = Quantity(type=np.float64, unit='degree', description='Angle a-b.')
+    volume = Quantity(type=np.float64, unit='meter**3', description='Cell volume.')
     space_group_number = Quantity(type=np.int32)
     space_group_symbol = Quantity(type=str)
     crystal_system = Quantity(type=str)
@@ -419,15 +440,17 @@ class MaterialsEntry(PlotSection, Schema):
     )
 
     def normalize(self, archive, logger):
-        """Copies ``elements`` into ``results.material.elements`` (the only
-        value written outside this data section) and checks the resolved
+        """Copies ``elements`` into ``results.material.elements`` and the
+        resolved structure into ``results.material.topology[0]`` (the only
+        values written outside this data section), and checks the resolved
         structure (problems into ``resolved_structure.check_problems``, one
-        warning). No symmetry analysis, no fetching."""
+        warning). No symmetry analysis, no geometry, no fetching."""
         super().normalize(archive, logger)
         copy_elements_to_results(self, archive)
         rs = self.resolved_structure
         if rs is None:
             return
+        copy_topology_node(rs, archive, logger)
         problems = check_resolved_structure(rs, self.formula)
         rs.check_problems = problems or None
         if problems:
@@ -446,6 +469,62 @@ def copy_elements_to_results(entry: MaterialsEntry, archive) -> None:
     if archive.results is None:
         archive.results = Results()
     archive.results.material = Material(elements=list(entry.elements))
+
+
+TOPOLOGY_SYSTEM_ID = 'results/material/topology/0'
+NODE_SYMMETRY_FIELDS = (
+    'space_group_number', 'space_group_symbol', 'crystal_system', 'bravais_lattice',
+    'point_group', 'hall_number', 'hall_symbol', 'prototype_name',
+    'prototype_label_aflow', 'strukturbericht_designation')
+NODE_CELL_FIELDS = ('a', 'b', 'c', 'alpha', 'beta', 'gamma', 'volume')
+
+
+def copy_topology_node(rs: ResolvedStructure, archive, logger) -> None:
+    """ONE node results.material.topology[0] for NOMAD's Material card,
+    copied from the resolved structure: atoms, symmetry, cell, formulas,
+    n_atoms. Nothing is computed. A value NOMAD's definition refuses (e.g. a
+    prototype_name outside its enum) is left out with a warning. Without
+    positions (entries built before) no node is written."""
+    from nomad.datamodel.results import Cell, Material, Results, SymmetryNew, System
+
+    if rs.positions is None or rs.lattice_vectors is None or not rs.labels:
+        return
+    atoms_cls = System.m_def.all_properties['atoms'].sub_section.section_cls
+    node = System(system_id=TOPOLOGY_SYSTEM_ID, label='conventional cell',
+                  structural_type='bulk')
+    node.atoms = atoms_cls(
+        positions=rs.positions, lattice_vectors=rs.lattice_vectors,
+        periodic=[True, True, True], labels=list(rs.labels))
+    if rs.species is not None:
+        node.atoms.species = rs.species
+    for name in ('chemical_formula_hill', 'chemical_formula_iupac', 'n_atoms'):
+        _copy(rs, node, name, logger)
+    symmetry = SymmetryNew()
+    for name in NODE_SYMMETRY_FIELDS:
+        _copy(rs, symmetry, name, logger)
+    if symmetry.m_to_dict():
+        node.symmetry = symmetry
+    cell = Cell()
+    for name in NODE_CELL_FIELDS:
+        _copy(rs, cell, name, logger)
+    if cell.m_to_dict():
+        node.cell = cell
+    if archive.results is None:
+        archive.results = Results()
+    if archive.results.material is None:
+        archive.results.material = Material()
+    archive.results.material.topology = [node]
+
+
+def _copy(source, target, name, logger) -> None:
+    """target.name = source.name if set; refused values left out (warning)."""
+    value = getattr(source, name)
+    if value is None:
+        return
+    try:
+        setattr(target, name, value)
+    except Exception as exc:  # noqa: BLE001 - any refusal of NOMAD's definition
+        logger.warning(f'topology node: {name}={value!r} left out ({exc})')
 
 
 def check_resolved_structure(rs: ResolvedStructure, formula) -> list[str]:

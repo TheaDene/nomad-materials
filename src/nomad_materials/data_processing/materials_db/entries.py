@@ -82,11 +82,17 @@ def resolved_structure(record: dict):
     if not s.get('structure_source') or not s.get('symmetry'):
         return None
     sym = s['symmetry']
+    cell = np.asarray(s['cell'], dtype=float)
+    frac = np.asarray(s['frac'], dtype=float)
     rs = ResolvedStructure(
         structure_source=s['structure_source'],
-        lattice_vectors=np.asarray(s['cell'], dtype=float) * ureg.angstrom,
+        lattice_vectors=cell * ureg.angstrom,
         labels=list(s['symbols']),
-        scaled_positions=np.asarray(s['frac'], dtype=float))
+        scaled_positions=frac)
+    # what NOMAD's topology node needs, computed here so that normalize only
+    # copies (ACTION_PLAN.md, Invariants)
+    for key, value in topology_node_values(s['symbols'], cell, frac).items():
+        setattr(rs, key, value)
     for key in RESOLVED_SYMMETRY_FIELDS:
         if sym.get(key) is not None:
             setattr(rs, key, sym[key])
@@ -103,6 +109,38 @@ def resolved_structure(record: dict):
         s['symbols'], s['cell'], sym.get('space_group_number'),
         s.get('wyckoff_sets') or [], formula) or None
     return rs
+
+
+def topology_node_values(symbols, cell_angstrom, frac) -> dict:
+    """Cartesian positions, atomic numbers, cell parameters, formulas and
+    n_atoms of a cell (Angstrom in, SI units out as pint quantities), for the
+    topology node of NOMAD's Material card."""
+    from ase.data import atomic_numbers
+    from nomad.atomutils import Formula
+    from nomad.units import ureg
+
+    cell = np.asarray(cell_angstrom, dtype=float)
+    frac = np.asarray(frac, dtype=float).reshape(-1, 3)
+    lengths = np.linalg.norm(cell, axis=1)
+
+    def angle(i, j):
+        cos = np.dot(cell[i], cell[j]) / (lengths[i] * lengths[j])
+        return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+
+    out = dict(
+        positions=(frac @ cell) * ureg.angstrom,
+        species=[atomic_numbers.get(x, 0) for x in symbols],
+        n_atoms=len(symbols),
+        a=lengths[0] * ureg.angstrom, b=lengths[1] * ureg.angstrom,
+        c=lengths[2] * ureg.angstrom,
+        alpha=angle(1, 2) * ureg.degree, beta=angle(0, 2) * ureg.degree,
+        gamma=angle(0, 1) * ureg.degree,
+        volume=abs(float(np.linalg.det(cell))) * ureg.angstrom ** 3)
+    if len(symbols):
+        formula = Formula(''.join(symbols))
+        out.update(chemical_formula_hill=formula.format('hill'),
+                   chemical_formula_iupac=formula.format('iupac'))
+    return out
 
 
 def reduced_formula(formula: str) -> str:

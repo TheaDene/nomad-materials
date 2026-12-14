@@ -68,12 +68,22 @@ def test_stored_cell_in_metres(entries, mid):
 
 
 @pytest.mark.parametrize("mid", sorted(MATERIALS))
-def test_only_the_elements_are_written_into_results(entries, mid):
-    """A MaterialsEntry writes only results.material.elements (for the
-    Materials app's periodic table); nothing else of NOMAD's results
-    section, so it is not listed in NOMAD's calculation searches."""
+def test_only_elements_and_one_topology_node_in_results(entries, mid):
+    """A MaterialsEntry writes only results.material.elements (periodic-table
+    filter) and one topology node (NOMAD's Material card), copied from the
+    resolved structure: same cell (metres) and symmetry."""
     children, _ = entries
-    assert children[mid].results.m_to_dict() == {'material': {'elements': ['Si']}}
+    results = children[mid].results.m_to_dict()
+    assert set(results) == {'material'}
+    assert set(results['material']) == {'elements', 'topology'}
+    (node,) = results['material']['topology']
+    rs = children[mid].m_to_dict()['data']['resolved_structure']
+    np.testing.assert_allclose(node['atoms']['lattice_vectors'],
+                               rs['lattice_vectors'], rtol=1e-12)
+    np.testing.assert_allclose(node['atoms']['positions'], rs['positions'],
+                               rtol=1e-12, atol=1e-22)
+    assert node['symmetry']['space_group_number'] == rs['space_group_number'] == 227
+    assert node['n_atoms'] == 8 and node['chemical_formula_hill'] == 'Si8'
 
 
 def test_figures_logged_and_counted(entries):

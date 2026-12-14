@@ -121,14 +121,20 @@ def test_saved_archive_has_the_figure(processed, mid):
 @pytest.mark.parametrize("mid", sorted(MATERIALS))
 def test_saved_archive_keeps_the_structure_in_the_data_section(processed, mid):
     """After NOMAD's full processing the resolved cell is in the data section
-    (SI, metres) and results.material holds exactly the elements
-    (ACTION_PLAN.md, Invariants): NOMAD's results normalizer adds nothing."""
+    (SI, metres) and results.material holds exactly the elements and one
+    topology node (ACTION_PLAN.md, Invariants): NOMAD adds nothing."""
     archive = processed["archives"][mid]
     rs = archive["data"]["resolved_structure"]
     assert len(rs["labels"]) == 8
     assert rs["lattice_vectors"][0][0] == pytest.approx(A_SI * 1e-10)
     assert "check_problems" not in rs
-    assert archive["results"]["material"] == {"elements": ["Si"]}
+    material = archive["results"]["material"]
+    assert set(material) == {"elements", "topology"}
+    assert material["elements"] == ["Si"] and len(material["topology"]) == 1
+    node = material["topology"][0]
+    assert node["atoms"]["lattice_vectors"][0][0] == pytest.approx(A_SI * 1e-10)
+    assert node["cell"]["a"] == pytest.approx(A_SI * 1e-10)
+    assert "method" not in archive["results"]
 
 
 def test_timing_summary_on_the_mainfile_entry(processed):
@@ -165,12 +171,52 @@ def test_an_app_search_with_an_element_filter_finds_the_materials_entries(proces
             # the index derives these from the Material section definition
             # (n_elements, elements_exclusive from elements; structural_type's
             # default); the entry itself writes only the elements
-            assert h["results"]["material"] == {
+            material = h["results"]["material"]
+            assert "material_id" not in material and "symmetry" not in material
+            assert "method" not in h["results"]
+            assert {k: material[k] for k in INDEX_MATERIAL_SCALARS} == {
                 "elements": ["Si"], "n_elements": 1, "elements_exclusive": "Si",
                 "structural_type": "not processed"}
+            assert not [k for k in material if k.startswith("chemical_formula")]
         return sorted(h["data"]["material_id"] for h in page.data)
 
     assert found(["Si"]) == sorted(MATERIALS)
     assert found(["O"]) == []
-    for archive in processed["action_archives"].values():   # stored: only elements
-        assert archive["results"]["material"] == {"elements": ["Si"]}
+    for archive in processed["action_archives"].values():
+        assert set(archive["results"]["material"]) == {"elements", "topology"}
+        assert "method" not in archive["results"]
+
+
+INDEX_MATERIAL_SCALARS = ("elements", "n_elements", "elements_exclusive",
+                          "structural_type")
+
+
+def test_the_calculations_app_does_not_list_the_materials_entries(processed):
+    """NOMAD's Calculations app (locked filter: results.method.simulation.
+    program_name present) finds none of the MaterialsEntries; the Materials
+    app's locked filter finds all of them."""
+    from nomad.app.v1.models import MetadataPagination
+    from nomad.config import config
+    from nomad.metainfo.elasticsearch_extension import entry_index
+    from nomad.search import search
+
+    from nomad_materials.apps import MATERIALS as APP
+
+    entry_index.elastic_client.indices.refresh(index=TEST_INDEX)
+    apps = {ep.app.path: ep.app
+            for ep in config.plugins.entry_points.filtered_values()
+            if getattr(ep, "app", None) is not None}
+    calculations = apps["calculations"].filters_locked
+    assert calculations == {"quantities": "results.method.simulation.program_name"}
+    upload_id = processed["action_entries"][0].upload_id
+
+    def total(locked):
+        query = {"upload_id": upload_id}
+        for key, value in locked.items():
+            query[f"{key}:all"] = value if isinstance(value, list) else [value]
+        page = search(owner=None, query=query,
+                      pagination=MetadataPagination(page_size=0))
+        return page.pagination.total
+
+    assert total(calculations) == 0
+    assert total(APP.app.filters_locked) == len(MATERIALS)

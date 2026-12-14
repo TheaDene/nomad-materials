@@ -84,8 +84,8 @@ def test_start_form(entry_point):
     schema = _get_param_schema(MaterialsWorkflow.run, entry_point=entry_point)
     # user_id is filled in by NOMAD, position is internal
     assert set(schema["properties"]) == {
-        "material_ids", "max_per_material", "query", "min_samples",
-        "force_recompute", "ego_graph_two_hops", "resume_run_id"}
+        "material_ids", "material_ids_text", "max_per_material", "query",
+        "min_samples", "force_recompute", "ego_graph_two_hops", "resume_run_id"}
     assert schema.get("required", []) == []        # ids or resume: validator
 
 
@@ -214,3 +214,99 @@ def test_options_are_the_pipeline_options(entry_point):
     opts = RunOptions.from_mapping(entry_point.model_copy(
         update={"k": 3, "cache_dir": "/x"}).model_dump())
     assert (opts.k, opts.cache_dir, opts.species) == (3, "/x", "all")
+
+
+# --------------------------------------------------------------------------- #
+# material_ids_text: ids pasted as one text
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("text, ids", [
+    ("m1,m2,m3", ["m1", "m2", "m3"]),
+    ("m1 m2\nm3", ["m1", "m2", "m3"]),
+    (" m1 ,\n\n m2\t, , m3 \n", ["m1", "m2", "m3"]),          # blanks
+    ("m2\nm1\nm2\nm3\nm1", ["m2", "m1", "m3"]),                 # duplicates
+    ("fh3UBjhUVm4nxzeRd2JJuqw5oXYa\r\n3agMF_qg_FZ6tNFO72PIbZDgUN86",
+     ["fh3UBjhUVm4nxzeRd2JJuqw5oXYa", "3agMF_qg_FZ6tNFO72PIbZDgUN86"]),
+])
+def test_pasted_ids_are_split_stripped_and_deduplicated(text, ids):
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    data = MaterialsWorkflowInput(user_id="u", material_ids_text=text)
+    assert data.material_ids == ids
+    assert data.material_ids_text == ""             # moved into material_ids
+    assert data.to_config()["material_ids"] == ids  # config.json as before
+
+
+def test_pasted_ids_give_the_same_config_as_a_list():
+    """Same config (and so the same config hash) as the ids given as a list."""
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    pasted = MaterialsWorkflowInput(user_id="u", material_ids_text="m1, m2\nm3")
+    listed = MaterialsWorkflowInput(user_id="u", material_ids=["m1", "m2", "m3"])
+    assert pasted.to_config() == listed.to_config()
+    assert pasted == listed
+
+
+def test_pasted_ids_survive_the_temporal_round_trip():
+    """Serialized (start input, continue-as-new) the input holds the ids in
+    material_ids only, and validates again."""
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    data = MaterialsWorkflowInput(user_id="u", material_ids_text="m1 m2")
+    again = MaterialsWorkflowInput.model_validate_json(data.model_dump_json())
+    assert again == data and again.material_ids == ["m1", "m2"]
+
+
+@pytest.mark.parametrize("fields, message", [
+    ({"material_ids": ["m1"], "material_ids_text": "m2"}, "not in both"),
+    ({"material_ids_text": ", ,\n,"}, "holds no material ids"),
+    ({"material_ids_text": '["m1", "m2"]'}, "not material ids"),
+    ({"material_ids_text": "m1; m2"}, "not material ids"),
+    ({}, "required unless resume_run_id"),
+    ({"material_ids_text": "   \n  "}, "required unless resume_run_id"),
+    ({"material_ids": ["m1"], "material_ids_text": "m1",
+      "resume_run_id": "r1"}, "not in both"),
+])
+def test_id_source_errors(fields, message):
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    with pytest.raises(ValidationError, match=message):
+        MaterialsWorkflowInput(user_id="u", **fields)
+
+
+def test_resume_with_pasted_ids():
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    data = MaterialsWorkflowInput(user_id="u", resume_run_id="r1",
+                                  material_ids_text="m1\nm2")
+    assert data.material_ids == ["m1", "m2"]
+
+
+def test_nomad_validates_pasted_ids(entry_point, monkeypatch):
+    """NOMAD's own validation of a form submission (validate_action_arg)
+    accepts the text field and returns the ids in material_ids."""
+    from nomad.actions import plugin_adapter
+
+    monkeypatch.setattr(plugin_adapter, "get_actions",
+                        lambda: {ENTRY_POINT: entry_point})
+    data = plugin_adapter.validate_action_arg(
+        ENTRY_POINT, {"user_id": "u", "material_ids_text": "m1,m2\nm1"})
+    assert data.material_ids == ["m1", "m2"]
+    with pytest.raises(ValidationError, match="not in both"):
+        plugin_adapter.validate_action_arg(
+            ENTRY_POINT, {"user_id": "u", "material_ids": ["m1"],
+                          "material_ids_text": "m2"})
+
+
+def test_the_form_shows_the_text_field_as_a_text_area(entry_point):
+    """The schema NOMAD sends to the GUI carries the RJSF hint (the GUI
+    extracts 'uiSchema' keys), and the field is a plain string (no anyOf
+    type chooser)."""
+    from nomad.actions import plugin_adapter
+
+    from nomad_materials.actions.materials.workflows import MaterialsWorkflow
+
+    schema = plugin_adapter._get_param_schema(MaterialsWorkflow.run,
+                                              entry_point=entry_point)
+    field = schema["properties"]["material_ids_text"]
+    assert field["type"] == "string" and "anyOf" not in field
+    assert field["uiSchema"]["ui:widget"] == "textarea"

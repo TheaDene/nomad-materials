@@ -1,8 +1,9 @@
 """MaterialsEntry.normalize: checks the resolved structure in the data
 section (problems into resolved_structure.check_problems, one warning) and
-copies the elements into results.material.elements -- the only value it
-writes into NOMAD's results section; never runs MatID or spglib. The cell is
-stored in SI units."""
+copies into NOMAD's results section exactly results.material.elements and
+one topology node (results.material.topology[0], NOMAD's Material card);
+never material_id, results.method, material-level symmetry or formulas;
+never runs MatID or spglib, computes nothing. Everything in SI units."""
 
 import logging
 
@@ -11,6 +12,9 @@ import pytest
 from nomad.datamodel.datamodel import EntryArchive
 from nomad.units import ureg
 
+from nomad_materials.data_processing.materials_db.entries import (
+    topology_node_values,
+)
 from nomad_materials.schema_packages.materials_schema import (
     MaterialsEntry,
     ResolvedStructure,
@@ -33,6 +37,14 @@ def resolved(**change):
     sets = change.pop('wyckoff_sets', [dict(wyckoff_letter='a', element='Si',
                                             indices=list(range(8)), x=0.125)])
     values.update(change)
+    # what build_entries computes for the topology node, from the final cell
+    # (a test may override single values, or drop them with None)
+    node = topology_node_values(
+        values['labels'], values['lattice_vectors'].to('angstrom').magnitude,
+        values['scaled_positions'])
+    for key, value in node.items():
+        values.setdefault(key, value)
+    values = {k: v for k, v in values.items() if v is not None}
     rs = ResolvedStructure(**values)
     for ws in sets:
         rs.wyckoff_sets.append(ResolvedWyckoffSet(**ws))
@@ -68,6 +80,26 @@ def no_symmetry_analysis(monkeypatch):
 
 
 ONLY_ELEMENTS = {'material': {'elements': ['Si']}}
+NODE_KEYS = {'system_id', 'label', 'structural_type', 'atoms', 'symmetry', 'cell',
+             'chemical_formula_hill', 'chemical_formula_iupac', 'n_atoms'}
+
+
+def assert_elements_and_one_node(archive, elements=('Si',)):
+    """results holds exactly the elements and one topology node."""
+    content = results_content(archive)
+    assert set(content) == {'material'}               # no method, no properties
+    material = content['material']
+    assert set(material) == {'elements', 'topology'}  # no material_id, symmetry,
+    assert material['elements'] == list(elements)     # formulas at material level
+    (node,) = material['topology']
+    assert set(node) == NODE_KEYS
+    assert (node['system_id'], node['label'], node['structural_type']) == (
+        'results/material/topology/0', 'conventional cell', 'bulk')
+    assert set(node['atoms']) == {'positions', 'lattice_vectors', 'periodic',
+                                  'species', 'labels'}
+    assert node['atoms']['periodic'] == [True, True, True]
+    assert set(node['cell']) == {'a', 'b', 'c', 'alpha', 'beta', 'gamma', 'volume'}
+    return node
 
 
 def normalize(rs, formula='Si', elements=('Si',)):
@@ -89,9 +121,11 @@ def test_valid_structure_passes_and_only_the_elements_go_into_results():
     archive, log = normalize(resolved())
     rs = archive.data.resolved_structure
     assert rs.check_problems is None and log.warnings == []
-    # results.material holds exactly the elements: no material_id,
-    # composition, topology, symmetry, formulas or method
-    assert results_content(archive) == ONLY_ELEMENTS
+    node = assert_elements_and_one_node(archive)
+    assert (node['chemical_formula_hill'], node['chemical_formula_iupac'],
+            node['n_atoms']) == ('Si8', 'Si', 8)
+    assert node['atoms']['species'] == [14] * 8
+    assert node['atoms']['labels'] == ['Si'] * 8
     # the resolved values stay as they were stored
     assert (rs.space_group_number, rs.prototype_name) == (227, 'diamond')
     assert rs.wyckoff_sets[0].x == 0.125
@@ -123,7 +157,7 @@ def test_problems_are_recorded_in_the_data_section(change, problem):
     problems = archive.data.resolved_structure.check_problems
     assert any(problem in p for p in problems)
     assert len(log.warnings) == 1 and problem in log.warnings[0]
-    assert results_content(archive) == ONLY_ELEMENTS
+    assert archive.results.material.elements == ['Si']
 
 
 def test_composition_must_match_the_formula():
@@ -137,10 +171,9 @@ def test_entry_without_resolved_structure():
     assert log.warnings == [] and results_content(archive) == ONLY_ELEMENTS
 
 
-def test_entry_without_elements_writes_nothing_into_results():
+def test_entry_without_elements_gets_no_elements_in_results():
     archive, _ = normalize(resolved(), elements=None)
-    # NOMAD's EntryData.normalize adds an empty results section; nothing in it
-    assert results_content(archive) == {}
+    assert set(results_content(archive)['material']) == {'topology'}
 
 
 def test_multi_element_entry():
@@ -151,7 +184,10 @@ def test_multi_element_entry():
                                      indices=[4, 5, 6, 7])])
     archive, log = normalize(rs, formula='C4Si4', elements=('C', 'Si'))
     assert log.warnings == []
-    assert results_content(archive) == {'material': {'elements': ['C', 'Si']}}
+    node = assert_elements_and_one_node(archive, elements=('C', 'Si'))
+    assert (node['chemical_formula_hill'], node['chemical_formula_iupac']) == (
+        'C4Si4', 'SiC')
+    assert node['atoms']['species'] == [14] * 4 + [6] * 4
 
 
 def test_normalize_runs_with_a_standard_logger():
@@ -194,6 +230,60 @@ def test_built_entries_carry_the_checked_resolved_structure(tmp_path, monkeypatc
         fresh = Archive(data=MaterialsEntry.m_from_dict(data))
         fresh.data.normalize(fresh, Logger())
         assert fresh.data.resolved_structure.check_problems is None
-        assert results_content(fresh) == ONLY_ELEMENTS
+        assert_elements_and_one_node(fresh)
         assert (data['formula'], data['reduced_formula']) == ('Si8', 'Si')
     assert sources == {'Q': 'archive', 'R': 'matid'}
+
+
+def test_node_positions_and_cell_in_metres():
+    archive, _ = normalize(resolved())
+    node = assert_elements_and_one_node(archive)
+    np.testing.assert_allclose(node['atoms']['lattice_vectors'],
+                               np.eye(3) * A * 1e-10, rtol=1e-12)
+    np.testing.assert_allclose(node['atoms']['positions'],
+                               np.asarray(DIAMOND) * A * 1e-10, rtol=1e-12,
+                               atol=1e-22)
+    cell = node['cell']
+    assert [cell[k] for k in 'abc'] == pytest.approx([A * 1e-10] * 3)
+    assert [cell[k] for k in ('alpha', 'beta', 'gamma')] == pytest.approx(
+        [np.pi / 2] * 3)                                     # radians in NOMAD
+    assert cell['volume'] == pytest.approx((A * 1e-10) ** 3)
+
+
+def test_node_symmetry_equals_the_resolved_structure():
+    archive, _ = normalize(resolved(point_group='m-3m', hall_number=525,
+                                    hall_symbol='F 4d 2 3 -1d',
+                                    prototype_label_aflow='A_cF8_227_a',
+                                    strukturbericht_designation='A4'))
+    node = assert_elements_and_one_node(archive)
+    rs = archive.data.resolved_structure
+    fields = ('space_group_number', 'space_group_symbol', 'crystal_system',
+              'bravais_lattice', 'point_group', 'hall_number', 'hall_symbol',
+              'prototype_name', 'prototype_label_aflow',
+              'strukturbericht_designation')
+    assert node['symmetry'] == {f: getattr(rs, f) for f in fields}
+
+
+def test_a_value_nomad_refuses_is_left_out_with_a_warning():
+    archive, log = normalize(resolved(prototype_name='no such prototype'))
+    node = assert_elements_and_one_node(archive)
+    assert 'prototype_name' not in node['symmetry']
+    assert any('prototype_name' in w for w in log.warnings)
+
+
+def test_entries_built_before_get_no_node():
+    """No positions in resolved_structure (built before): elements only."""
+    archive, log = normalize(resolved(positions=None))
+    assert results_content(archive) == ONLY_ELEMENTS and log.warnings == []
+
+
+def test_normalize_computes_no_geometry(monkeypatch):
+    """normalize copies: no cell or position arithmetic (the node equals
+    the stored values even when they are inconsistent with the cell)."""
+    rs = resolved()
+    rs.a = 1.0 * ureg.angstrom              # deliberately not |lattice vector a|
+    rs.positions = np.zeros((8, 3)) * ureg.angstrom
+    archive, _ = normalize(rs)
+    node = assert_elements_and_one_node(archive)
+    assert node['cell']['a'] == pytest.approx(1e-10)
+    assert node['atoms']['positions'] == [[0.0, 0.0, 0.0]] * 8
