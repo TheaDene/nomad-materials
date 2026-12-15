@@ -72,7 +72,7 @@ FILTER_CONFIG = {
 #   4  l2 norm over the non-zero values only (no dense array of the global
 #      width per structure): rows equal dscribe's up to float32 rounding
 #      (relative ~1e-7) instead of bit-identical. Introduced together with
-#      the fixed species list of all 118 elements (parser default 'all')
+#      the fixed species list of all 118 elements (entry point default 'all')
 DESCRIPTOR_VERSION = 4
 
 # reason prefix for a descriptor computation that raised (as opposed to a
@@ -326,7 +326,7 @@ class MBTRCalculator:
 
 
 def atoms_from_representative_structure(rs: dict):
-    """ase.Atoms from the ``representative_structure`` JSON the parser writes
+    """ase.Atoms from the ``representative_structure`` JSON (structure_builder)
     (conventional cell, Angstrom). Using exactly this cell for the MBTR makes
     the descriptor reproducible from the published entry alone."""
     from ase import Atoms

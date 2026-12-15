@@ -3,9 +3,8 @@ activities, workflows, models}.py; entry point ``materials_action``).
 
 ``MaterialsAction`` runs the materials pipeline (materials_db/runner.py) on a
 Temporal CPU worker and writes one Materials entry per material_id into the
-action's fixed upload groups (run_state.py), shared by all runs. It is
-meant to replace the parser (parsers/) for large runs. The workflow and the
-activities are imported in ``load()`` only.
+action's fixed upload groups (run_state.py), shared by all runs. The
+workflow and the activities are imported in ``load()`` only.
 """
 from nomad.actions import TaskQueue
 from pydantic import Field, model_validator
@@ -24,7 +23,7 @@ with workflow.unsafe.imports_passed_through():
 
 class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
     # the pipeline options (symmetry_engine, ..., k, species) come from
-    # pipeline_options.PipelineOptions, shared with the parser entry point
+    # pipeline_options.PipelineOptions
 
     task_queue: str = Field(
         default=TaskQueue.CPU, description='Determines the task queue for this action'

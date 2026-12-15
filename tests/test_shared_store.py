@@ -1,4 +1,4 @@
-"""Nearest neighbours across *.materials.json files: two files processed one
+"""Nearest neighbours across runs: two runs ("files") processed one
 after the other with a shared cache_dir (feature store + materials registry).
 Fake NOMAD client and fake MBTR (no network, no dscribe).
 
@@ -17,7 +17,7 @@ pytest.importorskip("matid")
 pytest.importorskip("nomad")
 from ase.build import bulk  # noqa: E402
 from nomad.datamodel import EntryArchive, EntryMetadata  # noqa: E402
-from nomad_fakes import FakeCalc, si_diamond_results  # noqa: E402
+from nomad_fakes import FakeCalc, run_pipeline, si_diamond_results  # noqa: E402
 
 from nomad_materials.data_processing.materials_db import mbtr as M  # noqa: E402
 from nomad_materials.data_processing.materials_db.ego_graph import (  # noqa: E402
@@ -62,20 +62,12 @@ def _no_dscribe(monkeypatch):
 
 
 def process(tmp_path, name, mids, cache_dir, extra=None):
-    from nomad_materials.parsers import MaterialsParserEntryPoint
-
-    path = tmp_path / f"{name}.materials.json"
-    path.write_text(json.dumps({"material_ids": mids, **(extra or {})}))
-    parser = MaterialsParserEntryPoint(
-        name="MaterialsParser", k=1,
-        cache_dir=str(cache_dir) if cache_dir else None).load()
-    parser.client = lambda cfg: FakeClient()
-    parser.make_calc = FakeCalc
-    children = {}
-    for m in mids:
-        children[m] = EntryArchive(metadata=EntryMetadata(entry_id=f"ME-{m}"))
+    children = {m: EntryArchive(metadata=EntryMetadata(entry_id=f"ME-{m}"))
+                for m in mids}
     log = Logger()
-    parser.parse(str(path), EntryArchive(), logger=log, child_archives=children)
+    run_pipeline({"material_ids": mids, **(extra or {})}, children, key=name,
+                 client=FakeClient(), make_calc=FakeCalc, logger=log, k=1,
+                 cache_dir=str(cache_dir) if cache_dir else None)
     return children, log
 
 

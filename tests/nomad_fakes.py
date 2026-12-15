@@ -1,4 +1,4 @@
-"""A fake NOMAD API client for parser/processing tests (no network).
+"""A fake NOMAD API client for pipeline/processing tests (no network).
 
 Hits look like the API's for nomad_data.ARCHIVE_REQUIRED: both structures in
 results.material.topology, the "original" as atoms_ref with its atoms at the
@@ -12,7 +12,8 @@ Two diamond-Si materials, a = 5.47 A:
      structure_source 'matid'
 
 ``si_diamond_results`` is the archive ``results`` of a diamond-Si entry with
-a complete conventional cell, for the other tests' fakes.
+a complete conventional cell, for the other tests' fakes. ``run_pipeline``
+runs the whole pipeline in one process.
 """
 import numpy as np
 import scipy.sparse as sp
@@ -106,6 +107,26 @@ class FakeClient:
 
 
 CONFIG = '{"material_ids": ["Q", "R"], "max_per_material": 5}\n'
+
+
+def run_pipeline(cfg, archives, *, key="run", client=None, make_calc=None,
+                 logger=None, timer=None, **options):
+    """The whole pipeline in one process (runner.run_materials) for a config
+    dict, with the entry point's defaults and ``options`` (k, cache_dir,
+    data_dir, ...); fills ``archives`` ({material_id: EntryArchive}). Runs
+    with the same ``cache_dir`` share its stores (one work dir per ``key``).
+    Returns the process_materials report."""
+    from nomad_materials.data_processing.materials_db import runner
+    from nomad_materials.pipeline_options import PipelineOptions
+
+    opts = runner.RunOptions.from_mapping(PipelineOptions(**options).model_dump())
+    entry_ids = {m: a.metadata.entry_id if a.metadata is not None else None
+                 for m, a in archives.items()}
+    return runner.run_materials(
+        opts, cfg, key=key,
+        make_client=(lambda cfg: client) if client is not None else None,
+        archives=archives, entry_ids=entry_ids, make_calc=make_calc,
+        logger=logger, timer=timer)
 
 
 class FakeCalc:

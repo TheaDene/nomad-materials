@@ -1,11 +1,5 @@
-# nomad-materials/src/nomad_materials/parsers/_builder.py
 """
-Reusable analysis core for the materials parser (parsers/materials_parser.py).
-
-This is a refactor of the original stand-alone ``build_archives.py`` script.
-Everything related to the command line, DBSCAN-label loading and writing
-``*.archive.json`` files has been removed; what is left are the pure, importable
-helpers the parser needs:
+Structure analysis of the materials pipeline (records.py, entries.py):
 
   * element data (ase.data, with a small built-in fallback)
   * formula / composition helpers
@@ -537,7 +531,7 @@ def symmetry_and_topology(numbers, positions_ang, cell_ang, engine='auto', logge
 
     ``engine`` in {auto, matid, spglib}; 'auto' prefers MatID (NOMAD's engine)
     then spglib. Returns ``(None, None, None)`` if the chosen engine(s) are
-    unavailable or fail (the parser then leaves the summary fields null).
+    unavailable or fail (the summary fields then stay null).
     """
     want_matid = engine in ('auto', 'matid') and _HAVE_MATID
     want_spglib = engine in ('auto', 'spglib') and _HAVE_SPGLIB

@@ -12,7 +12,6 @@ finds the most similar materials (k nearest neighbours of MBTR descriptors).
 | `materials_action` | NOMAD Action (Temporal, CPU worker) that runs the pipeline for a list of `material_id`s and writes one `MaterialsEntry` per material into a fixed set of uploads. Runs can be resumed. |
 | `nomad_materials_schema` | `MaterialsEntry`: the data model of one material (coverage, symmetry, Wyckoff positions, resolved structure, neighbourhood, neighbour-graph statistics, figures). |
 | `nomad_materials_app` | The **Materials** search app (`/apps/materials`). |
-| `nomad_materials_parser` | The same pipeline run from a `*.materials.json` mainfile; for small test sets. |
 
 The pipeline itself (`src/nomad_materials/data_processing/materials_db/`)
 has three steps that only talk through files in a shared store directory:

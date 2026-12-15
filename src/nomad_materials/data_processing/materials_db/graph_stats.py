@@ -203,9 +203,8 @@ def compute_graph_stats(root, settings: MaterialsSettings | None = None, *,
 def full_run(root, settings: MaterialsSettings | None = None, *,
              make_calc: Callable | None = None, log=print) -> dict:
     """The full-run part of the Action, for one store root (e.g. the
-    parser's cache_dir): the neighbour lists of EVERY material, then their
-    graph statistics. Entries pick both up on their next build_entries
-    (reprocessing an upload keeps these lists, see the parser)."""
+    entry point's cache_dir): the neighbour lists of EVERY material, then their
+    graph statistics. Entries pick both up on their next build_entries."""
     from .neighbours import compute_neighbours
 
     settings = settings or MaterialsSettings()
@@ -222,10 +221,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Full run over a materials store: neighbour lists of all "
                     "materials, then in-degree / mutual / uniqueness.")
-    ap.add_argument("root", help="store root (the parser's cache_dir)")
+    ap.add_argument("root", help="store root (the entry point's cache_dir)")
     ap.add_argument("--k", type=int, default=KNN_K)
     ap.add_argument("--species", default="all",
-                    help="as the parser entry point option (default: all)")
+                    help="as the entry point option (default: all)")
     ap.add_argument("--block-rows", type=int, default=None)
     args = ap.parse_args(argv)
     settings = MaterialsSettings(k=args.k, species=args.species,

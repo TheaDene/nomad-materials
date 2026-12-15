@@ -1,5 +1,5 @@
 """Local archive data (download.py -> data folder -> LocalArchiveSource) and
-the parser running on it without any network access.
+the pipeline running on it without any network access.
 
 The fake API serves FULL archives (more runs, sections and quantities than
 the pipeline reads) and applies ``required`` like the real API does, so the
@@ -25,6 +25,7 @@ from nomad_fakes import (  # noqa: E402
     material_of,
     no_cell_hit,
     nomad_cell_hit,
+    run_pipeline,
 )
 
 from nomad_materials.data_processing.materials_db import download as D  # noqa: E402
@@ -266,7 +267,7 @@ def test_local_source_refuses_other_filters_and_lists_missing_materials(tmp_path
 
 
 # --------------------------------------------------------------------------- #
-# the parser on local data, without network
+# the pipeline on local data, without network
 # --------------------------------------------------------------------------- #
 class Logger:
     def __init__(self):
@@ -285,20 +286,12 @@ def no_network(monkeypatch):
 
 
 def _parse(tmp_path, name, *, data_dir=None, client=None, config=None):
-    from nomad_materials.parsers import MaterialsParserEntryPoint
-
-    path = tmp_path / f"{name}.materials.json"
-    path.write_text(json.dumps(config or {"material_ids": ["Q", "R"],
-                                          "max_per_material": 5}))
-    parser = MaterialsParserEntryPoint(
-        name="MaterialsParser", k=1, data_dir=str(data_dir) if data_dir else None,
-        cache_dir=str(tmp_path / f"cache-{name}")).load()
-    if client is not None:
-        parser.client = lambda cfg: client
-    parser.make_calc = FakeCalc
     children = {m: EntryArchive() for m in ("Q", "R")}
     log = Logger()
-    parser.parse(str(path), EntryArchive(), logger=log, child_archives=children)
+    run_pipeline(config or {"material_ids": ["Q", "R"], "max_per_material": 5},
+                 children, key=name, client=client, make_calc=FakeCalc,
+                 logger=log, k=1, data_dir=str(data_dir) if data_dir else None,
+                 cache_dir=str(tmp_path / f"cache-{name}"))
     return children, log
 
 
@@ -311,7 +304,8 @@ def _comparable(child):
     return d
 
 
-def test_parser_on_local_data_equals_the_api_run(tmp_path, monkeypatch, no_network):
+def test_local_data_gives_the_same_entries_as_the_api(
+        tmp_path, monkeypatch, no_network):
     monkeypatch.setattr(M, "dscribe_version", lambda: "test")
     _download(tmp_path)
     via_api, _ = _parse(tmp_path, "api", client=FakeAPI())
@@ -325,7 +319,7 @@ def test_parser_on_local_data_equals_the_api_run(tmp_path, monkeypatch, no_netwo
     assert local["Q"].data.coverage.n_entries == 2
 
 
-def test_parser_warns_about_what_the_local_data_does_not_have(
+def test_warnings_about_what_the_local_data_does_not_have(
         tmp_path, monkeypatch, no_network):
     monkeypatch.setattr(M, "dscribe_version", lambda: "test")
     _download(tmp_path, mids=["Q"], max_per_material=1)

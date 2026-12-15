@@ -1,7 +1,7 @@
-"""Wyckoff sets of the representative conventional cell (``_builder._via_matid``):
-free parameters, multiplicity, site symmetry, coordinate template and the
-evaluated representative position, plus the sanity checks and the mapping
-onto the schema's MaterialsWyckoffSet."""
+"""Wyckoff sets of the representative conventional cell
+(``structure_builder._via_matid``): free parameters, multiplicity, site
+symmetry, coordinate template and the evaluated representative position, plus
+the sanity checks and the mapping onto the schema's MaterialsWyckoffSet."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from ase.build import bulk
 
-from nomad_materials.parsers._builder import (
+from nomad_materials.data_processing.materials_db.structure_builder import (
     _check_wyckoff_sets,
     _evaluate_coordinate,
     symmetry_and_topology,

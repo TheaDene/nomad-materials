@@ -1102,7 +1102,7 @@ def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict
                  force_recompute: bool = False, store_dir: Path = None):
     """process_materials + compute_neighbours for ``material_ids`` in one
     call, with the result as one row per material (rows.py). Kept for
-    scripts and tests; the parser uses the three
+    scripts and tests; the action uses the three
     functions directly. ``store_dir``: the root (default ``work``).
     Returns (rows, metadata, report)."""
     from .layout import MaterialsRoot, MaterialsSettings

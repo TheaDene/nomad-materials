@@ -1,5 +1,5 @@
-"""Deployment options of the materials pipeline, shared by the parser entry
-point (parsers/) and the action entry point (actions/). Mirrors
+"""Deployment options of the materials pipeline: the fields of the action's
+entry point (actions/) that the pipeline uses. Mirrors
 materials_db.runner.RunOptions, which the pipeline itself uses
 (``RunOptions.from_mapping(entry_point.model_dump())``)."""
 

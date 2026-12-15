@@ -23,7 +23,7 @@ from nomad_materials.data_processing.materials_db.layout import KNN_K
 
 entry_schema = 'nomad_materials.schema_packages.materials_schema.MaterialsEntry'
 
-# NOTE: only quantities that the parser actually populates are exposed as
+# NOTE: only quantities that the action actually populates are exposed as
 # columns / menu items here (the schema itself has no never-filled ones).
 #
 # The kNN neighbour table (data.nearest_neighbors) is NOT exposed here: it is

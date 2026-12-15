@@ -97,8 +97,8 @@ class NomadClient:
         self.n_requests = 0
         self.n_requests_by_path: dict[str, int] = {}
         # on_request(**fields) is called once per page of iter_index and
-        # fetch_archives (fields: see _report); the parser sums them per
-        # endpoint for the timing summary
+        # fetch_archives (fields: see _report); runner.request_totals
+        # sums them per endpoint for the timing summary
         self.on_request = None
         self._last_bytes = 0
 

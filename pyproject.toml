@@ -46,7 +46,7 @@ dev = [
     # nomad.infrastructure's imports (mongoengine), used by the Oasis tests
     "nomad-lab[infrastructure]>=2.0.1",
 ]
-# the materials pipeline (parser and CPU action worker): symmetry, MBTR, kNN
+# the materials pipeline (the CPU action worker): symmetry, MBTR, kNN
 cpu-action = [
     "matid>=2.2",
     "dscribe>=2.1",
@@ -143,7 +143,6 @@ where = ["src"]
 [project.entry-points."nomad.plugin"]
 nomad_materials_app = "nomad_materials.apps:MATERIALS"
 nomad_materials_schema = "nomad_materials.schema_packages:materials_schema_entry_point"
-nomad_materials_parser = "nomad_materials.parsers:materials_parser_entry_point"
 materials_action = "nomad_materials.actions.materials:materials_action"
 
 [tool.pytest.ini_options]

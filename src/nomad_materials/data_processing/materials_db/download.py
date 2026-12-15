@@ -7,7 +7,7 @@ of the materials pipeline that needs the network when running locally.
         alexandria.materials.json local_data/alexandria
 
 The config file is a *.materials.json: material_ids, and optionally
-max_per_material (default 200, as the parser; 0 = all entries), query and
+max_per_material (default 200, as the action; 0 = all entries), query and
 api. ``--max-per-material`` overrides the file.
 
   1. index    every entry of these materials (entry_id, material_id) ->

@@ -1,5 +1,5 @@
 """Nearest-neighbour ego graph (PlotlyFigure) of entries built by the
-parser's pipeline (process_materials -> compute_neighbours -> build_entries):
+pipeline (process_materials -> compute_neighbours -> build_entries):
 10 diamond-Si materials with graded lattice constants, entries for 7 of them,
 so several neighbours lie outside the built set. No network, no dscribe
 (nomad_fakes.FakeCalc)."""

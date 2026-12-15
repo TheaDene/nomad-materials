@@ -3,7 +3,7 @@ Settings and on-disk layout of the materials pipeline.
 
 The pipeline is three functions (pipeline.process_materials,
 neighbours.compute_neighbours, entries.build_entries) that only talk to each
-other through files under one root directory (the parser's ``cache_dir``;
+other through files under one root directory (the entry point's ``cache_dir``;
 in production a directory on the shared file system that every worker can
 reach):
 
@@ -38,16 +38,15 @@ from .jsonstore import JsonShardStore
 
 # k of the nearest-neighbour lists: ONE value for every kNN-derived quantity
 # (lists, mean similarity, in-degree, mutual neighbours, figures, app
-# titles). The parser entry point option ``k`` defaults to it; a k in a
+# titles). The entry point option ``k`` defaults to it; a k in a
 # *.materials.json is ignored.
 KNN_K = 10
 
 
 @dataclass(frozen=True)
 class MaterialsSettings:
-    """Everything that controls a run, with its defaults. The parser fills it
-    from its entry point options and the *.materials.json; an Action passes
-    its own."""
+    """Everything that controls a run, with its defaults. RunOptions.settings
+    fills it from the entry point options and a run's settings."""
     # which entries, how the representative is chosen
     max_per_material: int = 200          # entries per material (0 = all)
     query: dict = field(default_factory=dict)   # extra search filters

@@ -10,8 +10,8 @@ One ``PipelineTimer`` per processing run. Two kinds of measurement:
                     Used for the per-item statistics in the summary.
 
 Stage and item records are only kept in memory, nothing is logged per stage
-or item: ``summary_fields()`` builds the content of the one INFO log
-``'pipeline timing summary'`` the parser emits at the end (statistics and
+or item: ``summary_fields()`` builds the timing summary at the end (the
+action's timing/<activity>.json files; statistics and
 slowest items come from the in-memory records). Overhead: two
 perf_counter() calls and one small dict per measurement.
 """
@@ -123,7 +123,7 @@ class PipelineTimer:
         return out
 
     def summary_fields(self) -> dict:
-        """Everything for the one 'pipeline timing summary' log."""
+        """Everything for the timing summary."""
         st, f = self.stages, self.stage_fields
         grouped = {s for g in STAGE_GROUPS.values() for s in g}
         out: dict = {}

@@ -1,6 +1,6 @@
 """NomadInternalSource with NOMAD's search, files and RequiredReader faked
-(no Elasticsearch, MongoDB or uploads needed), and the parser's choice of
-data source."""
+(no Elasticsearch, MongoDB or uploads needed), and the choice of data
+source from the entry point options."""
 from __future__ import annotations
 
 import os
@@ -39,8 +39,9 @@ def _archive(eid, uid, mid):
 
 
 # entry_id -> (upload_id, material_id, parser_name); e9 is a MaterialsEntry
-# of the parser, e8 one of the action (archive.json, told apart by entry_type
-# only; a material id here would be a bug elsewhere, it is still left out)
+# of the former materials parser, e8 one of the action (archive.json, told
+# apart by entry_type only; a material id here would be a bug elsewhere, it
+# is still left out)
 ENTRIES = {
     "e1": ("u1", "mA", AIMS), "e2": ("u1", "mA", AIMS), "e3": ("u2", "mB", AIMS),
     "e4": ("u2", "mB", AIMS), "e5": ("u3", "mA", AIMS), "e9": ("u9", "mA", OWN),
@@ -208,35 +209,35 @@ def test_requests_are_reported_like_api_requests(nomad):
     ({"source": "oasis", "data_dir": "DATA"}, "NomadInternalSource"),
     ({"source": "api", "data_dir": "DATA"}, "NomadClient"),
 ])
-def test_the_parser_picks_its_source(nomad, monkeypatch, tmp_path, options, expected):
+def test_the_options_pick_the_source(nomad, monkeypatch, tmp_path, options, expected):
     from nomad_materials.data_processing.materials_db import local_source
-    from nomad_materials.parsers.materials_parser import MaterialsParser
+    from nomad_materials.data_processing.materials_db.runner import RunOptions
 
     monkeypatch.setattr(local_source.LocalArchiveSource, "__init__",
                         lambda self, root: None)
-    parser = MaterialsParser(**options)
-    assert type(parser.client({})).__name__ == expected
+    client = RunOptions.from_mapping(options).make_client({})
+    assert type(client).__name__ == expected
 
 
-def test_the_parser_refuses_an_unknown_source(nomad):
-    from nomad_materials.parsers.materials_parser import MaterialsParser
+def test_an_unknown_source_is_refused(nomad):
+    from nomad_materials.data_processing.materials_db.runner import RunOptions
 
     with pytest.raises(ValueError, match="unknown source"):
-        MaterialsParser(source="ftp").client({})
+        RunOptions(source="ftp").make_client({})
     with pytest.raises(ValueError, match="needs data_dir"):
-        MaterialsParser(source="local").client({})
+        RunOptions(source="local").make_client({})
 
 
 def test_figure_links_follow_the_entry_url_template():
-    from nomad_materials.parsers.materials_parser import (
+    from nomad_materials.data_processing.materials_db.runner import (
         DEFAULT_ENTRY_URL,
-        _entry_url_of,
+        entry_url_of,
     )
 
-    assert _entry_url_of(DEFAULT_ENTRY_URL)("E1") == "/apps/materials/E1"
-    assert _entry_url_of("https://x.org/gui/v2/apps/materials/{entry_id}")("E1") \
+    assert entry_url_of(DEFAULT_ENTRY_URL)("E1") == "/apps/materials/E1"
+    assert entry_url_of("https://x.org/gui/v2/apps/materials/{entry_id}")("E1") \
         == "https://x.org/gui/v2/apps/materials/E1"
-    assert _entry_url_of("") is None
+    assert entry_url_of("") is None
 
 
 def test_the_installation_is_only_read(nomad, tmp_path, monkeypatch):

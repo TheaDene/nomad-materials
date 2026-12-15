@@ -1,15 +1,13 @@
 """Graph statistics of the kNN lists (graph_stats.py): in-degree, mutual
-neighbours, uniqueness; only from a full run; reused by the parser; shown
+neighbours, uniqueness; only from a full run; reused by later runs; shown
 in the entries."""
 from __future__ import annotations
-
-import json
 
 import pytest
 
 pytest.importorskip("nomad")
 from nomad.datamodel import EntryArchive, EntryMetadata  # noqa: E402
-from nomad_fakes import FakeCalc  # noqa: E402
+from nomad_fakes import FakeCalc, run_pipeline  # noqa: E402
 from test_shared_store import FakeClient, Logger  # noqa: E402
 
 from nomad_materials.data_processing.materials_db import mbtr as M  # noqa: E402
@@ -58,19 +56,12 @@ def test_self_and_duplicate_ids_do_not_count():
 
 
 def _process(tmp_path, name, mids, cache, k=1):
-    """One *.materials.json through the parser (fake client and MBTR)."""
-    from nomad_materials.parsers import MaterialsParserEntryPoint
-
-    path = tmp_path / f"{name}.materials.json"
-    path.write_text(json.dumps({"material_ids": mids}))
-    parser = MaterialsParserEntryPoint(name="MaterialsParser", k=k,
-                                       cache_dir=str(cache)).load()
-    parser.client = lambda cfg: FakeClient()
-    parser.make_calc = FakeCalc
+    """One run of the pipeline on ``mids`` (fake client and MBTR)."""
     children = {m: EntryArchive(metadata=EntryMetadata(entry_id=f"ME-{m}"))
                 for m in mids}
     log = Logger()
-    parser.parse(str(path), EntryArchive(), logger=log, child_archives=children)
+    run_pipeline({"material_ids": mids}, children, key=name, client=FakeClient(),
+                 make_calc=FakeCalc, logger=log, k=k, cache_dir=str(cache))
     return children, log
 
 
@@ -108,9 +99,10 @@ def test_entries_without_a_full_run_have_no_stats(tmp_path):
 
 
 def test_a_k_in_the_config_file_is_ignored(tmp_path):
-    from nomad_materials.parsers import MaterialsParserEntryPoint
+    from nomad_materials.data_processing.materials_db.runner import RunOptions
+    from nomad_materials.pipeline_options import PipelineOptions
 
-    parser = MaterialsParserEntryPoint(name="MaterialsParser").load()
-    assert parser.settings({"k": 3}).k == parser.k == 10
+    options = RunOptions.from_mapping(PipelineOptions().model_dump())
+    assert options.settings({"k": 3}).k == options.k == 10
     root = MaterialsRoot(tmp_path / "r")
     assert root.graph_stats_meta("x") == {}

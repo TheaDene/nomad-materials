@@ -4,11 +4,11 @@ record (records.py) and its neighbour list (neighbours.py). Pure data
 mapping, no structure analysis: an entry can be rebuilt cheaply whenever its
 neighbour list changes.
 
-``build_entries`` fills given archives (the parser's child archives; an
-Action can pass fresh EntryArchives and write them out with
-``write_archives``). It also records the entry_id of every built entry in the
-entries store, and draws the nearest-neighbour figure from the stores, so
-neighbours from any run are drawn with their details.
+``build_entries`` fills given archives (the action passes fresh EntryArchives
+and writes them out with ``write_archives``). It also records the entry_id of
+every built entry in the entries store, and draws the nearest-neighbour
+figure from the stores, so neighbours from any run are drawn with their
+details.
 
 ``EntryBuilder`` holds the mapping itself.
 """
@@ -21,7 +21,9 @@ from pathlib import Path
 
 import numpy as np
 
-from nomad_materials.parsers import _builder as Builder
+from nomad_materials.data_processing.materials_db import (
+    structure_builder as Builder,
+)
 
 from .layout import MaterialsRoot, MaterialsSettings
 
@@ -44,7 +46,7 @@ FREE_PARAMETER_DECIMALS = 3
 
 def wyckoff_positions(wyckoff_sets) -> list[dict]:
     """The fields of one MaterialsWyckoffSite row for each set of
-    topology.symmetry.wyckoff_sets (``_builder._via_matid`` fills them; the
+    topology.symmetry.wyckoff_sets (``structure_builder._via_matid`` fills them; the
     spglib fallback only letter, element and indices). ``label`` is
     multiplicity + letter, e.g. 8a; the free parameters are rounded to
     FREE_PARAMETER_DECIMALS."""
@@ -274,7 +276,7 @@ class EntryBuilder:
                 if sym_block.get(key) is not None}
             if parent:
                 materials.parent_symmetry = ParentSymmetry(**parent)
-            # matched on the parent (0.4 A) symmetry, see _builder._via_matid
+            # matched on the parent (0.4 A) symmetry, see structure_builder._via_matid
             materials.prototype_label = (structure_name
                                          or sym_block.get('prototype_aflow_id'))
             if topology0 and topology0.get('pearson_symbol'):

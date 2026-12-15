@@ -105,9 +105,9 @@ def test_timer_does_not_log_but_keeps_items_for_the_summary():
 def test_api_requests_are_summed_per_endpoint_not_logged():
     import inspect
 
-    from nomad_materials.parsers.materials_parser import MaterialsParser
+    from nomad_materials.data_processing.materials_db.runner import request_totals
 
-    f = MaterialsParser._request_totals
+    f = request_totals
     assert list(inspect.signature(f).parameters) == ["timer"]       # no logger
     timer = PipelineTimer()
     on_request = f(timer)

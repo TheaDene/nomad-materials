@@ -129,8 +129,8 @@ def test_run_ids_cannot_leave_the_runs_directory(run_id):
 
 
 def test_input_is_a_materials_config():
-    """to_config() is exactly the settings a *.materials.json may set, with
-    the pipeline's defaults."""
+    """to_config() is exactly the settings a run config may set
+    (runner.CONFIG_SETTINGS), with the pipeline's defaults."""
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
     from nomad_materials.data_processing.materials_db.layout import (
         MaterialsSettings,
@@ -199,18 +199,15 @@ def test_users_cannot_set_internal_fields(entry_point, monkeypatch, extra):
 
 
 def test_options_are_the_pipeline_options(entry_point):
-    """Every pipeline option of the action reaches runner.RunOptions, and the
-    parser and the action offer the same ones."""
+    """Every pipeline option of the action reaches runner.RunOptions."""
     import dataclasses
 
     from nomad_materials.data_processing.materials_db.runner import RunOptions
-    from nomad_materials.parsers import materials_parser_entry_point
     from nomad_materials.pipeline_options import PipelineOptions
 
     names = {f.name for f in dataclasses.fields(RunOptions)}
     assert names == set(PipelineOptions.model_fields)
     assert names <= set(type(entry_point).model_fields)
-    assert names <= set(type(materials_parser_entry_point).model_fields)
     opts = RunOptions.from_mapping(entry_point.model_copy(
         update={"k": 3, "cache_dir": "/x"}).model_dump())
     assert (opts.k, opts.cache_dir, opts.species) == (3, "/x", "all")

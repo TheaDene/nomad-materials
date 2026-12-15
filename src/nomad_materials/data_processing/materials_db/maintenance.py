@@ -19,7 +19,8 @@ was deleted, or its config file no longer lists it), so they stop being
 neighbours of anything: orphaned_materials finds them, prune_materials
 appends deletion markers to every store (safe while others write) and
 returns the materials whose neighbour lists named them, to be recomputed.
-The parser does both on every run with a shared cache_dir.
+Every run of the action does both at its start (runner.prune), when it
+reads from the installation (source oasis).
 
     python -m nomad_materials.data_processing.materials_db.maintenance ROOT \\
         [--knn-block-rows N | --knn-max-memory-gb X] [--species all]

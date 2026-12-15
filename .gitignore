@@ -139,8 +139,9 @@ local_data/
 # caches of the materials pipeline (parser cache_dir, scripts)
 /.materials_cache*/
 
-# kept locally, not part of the plugin: material-id lists (parser and
-# download.py inputs), the working plan and the timing analysis
+# kept locally, not part of the plugin: material-id lists (download.py
+# inputs), the working plan, the timing analysis and the former parser
 /src/nomad_materials/*.materials.json
 /ACTION_PLAN.md
 /analysis/
+/local_parser/

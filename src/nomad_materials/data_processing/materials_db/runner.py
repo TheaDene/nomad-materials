@@ -1,7 +1,7 @@
 """
-Plain-Python driver of the materials pipeline: what the parser
-(parsers/materials_parser.py) and the Action (actions/) share, with no NOMAD
-parser or Temporal dependency.
+Plain-Python driver of the materials pipeline: the steps the Action
+(actions/) runs, with no Temporal dependency, and ``run_materials``, the whole
+pipeline in one process (for scripts and the tests).
 
 ``RunOptions`` are the deployment options (the entry point's fields: species,
 symmetry engine, cache_dir, source, ...); a run's own settings come from a
@@ -13,14 +13,11 @@ three steps of layout.py for one set of material_ids:
     entries.build_entries         fills the given archives
 
 ``logger`` is a structlog-style logger (``logger.info(msg, **fields)``) or
-None; all log messages are the ones the parser wrote before this module
-existed.
+None.
 """
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import json
 import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -37,15 +34,6 @@ DEFAULT_ENTRY_URL = "/apps/materials/{entry_id}"
 # k is fixed by the deployment too (one k for every kNN-derived quantity).
 CONFIG_SETTINGS = ("max_per_material", "query", "min_samples",
                    "force_recompute", "ego_graph_two_hops")
-
-
-def read_config(path) -> dict | None:
-    """The config dict, or None if the file is not a valid materials config."""
-    try:
-        cfg = json.loads(Path(path).read_text())
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-    return check_config(cfg)
 
 
 def check_config(cfg) -> dict | None:
@@ -71,8 +59,8 @@ def entry_url_of(template: str | None):
 
 @dataclasses.dataclass(frozen=True)
 class RunOptions:
-    """Deployment options of the pipeline (the parser's and the action's
-    entry point fields; descriptions there)."""
+    """Deployment options of the pipeline (the action's entry point fields,
+    pipeline_options.PipelineOptions; descriptions there)."""
     symmetry_engine: str = "auto"
     knn_descriptor: str = "auto"
     max_neighbors: int = 0
@@ -88,7 +76,7 @@ class RunOptions:
     @classmethod
     def from_mapping(cls, values: Mapping) -> RunOptions:
         """From an entry point's dict; unknown keys are ignored, empty values
-        get the defaults (as the parser always did)."""
+        get the defaults."""
         names = {f.name for f in dataclasses.fields(cls)}
         v = {key: val for key, val in values.items() if key in names}
         if "max_neighbors" in v:
@@ -141,11 +129,6 @@ class RunOptions:
 # --------------------------------------------------------------------------- #
 # helpers of run_materials
 # --------------------------------------------------------------------------- #
-def work_key(path) -> str:
-    """Name of the persistent work directory of a config file in cache_dir."""
-    return hashlib.sha1(str(Path(path).resolve()).encode()).hexdigest()[:16]
-
-
 def open_work_dir(cache_dir: str | None, key: str, logger=None, timer=None):
     """(work directory context, shared directory or None).
 
@@ -159,7 +142,7 @@ def open_work_dir(cache_dir: str | None, key: str, logger=None, timer=None):
         if timer is not None:
             timer.count_warning("cache_dir not set")
         if logger is not None:
-            logger.warning("cache_dir is not set on the parser entry point: "
+            logger.warning("cache_dir is not set on the entry point: "
                            "nearest neighbours are only searched among the "
                            "material_ids of this file")
         return tempfile.TemporaryDirectory(prefix="nomad-materials-"), None
@@ -212,13 +195,13 @@ def warn_ignored_settings(cfg: dict, options: RunOptions, warn, timer):
         # store, and its materials would never meet those of other files
         timer.count_warning("species in config file ignored")
         warn(f"'species' in the config file is ignored: the species list is "
-             f"fixed by the parser entry point ({options.species!r}) so that "
+             f"fixed by the entry point ({options.species!r}) so that "
              "materials of all files are comparable")
     if "k" in cfg and cfg["k"] != options.k:
         # one k for every kNN-derived quantity of all files
         timer.count_warning("k in config file ignored")
         warn(f"'k' in the config file ({cfg['k']}) is ignored: k is fixed by "
-             f"the parser entry point (k = {options.k}) so that all neighbour "
+             f"the entry point (k = {options.k}) so that all neighbour "
              "lists and kNN quantities use the same k")
 
 
@@ -312,17 +295,6 @@ def write_entries(root, settings, make_calc, archives, entry_ids, options, logge
     return result
 
 
-def log_timing_summary(logger, timer):
-    """One INFO log ``pipeline timing summary`` with all timings. Never
-    raises: timing must not fail a run."""
-    try:
-        if logger is not None:
-            logger.info("pipeline timing summary", **timer.summary_fields())
-    except Exception as exc:  # noqa: BLE001
-        if logger is not None:
-            logger.warning("pipeline timing summary failed", error=str(exc))
-
-
 # --------------------------------------------------------------------------- #
 # the whole pipeline for one config
 # --------------------------------------------------------------------------- #
@@ -336,7 +308,7 @@ def run_materials(options: RunOptions, cfg: dict, *, key: str,
     cfg        a valid materials config (check_config)
     make_client  make_client(cfg) -> a MaterialsDataSource; default
                options.make_client (tests pass a fake)
-    key        name of the persistent work directory in cache_dir (work_key)
+    key        name of the persistent work directory in cache_dir
     archives   {material_id: EntryArchive} to fill (missing ones are skipped)
     entry_ids  {material_id: entry_id} of these archives (neighbour links)
     Returns the process_materials report."""

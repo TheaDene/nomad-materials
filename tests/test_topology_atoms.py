@@ -1,14 +1,22 @@
 """The resolved structure of a MaterialsEntry (data section, SI units) for a
 representative with a NOMAD conventional cell and one with a MatID cell, and
-nothing in results. Runs the query parser on a fake NOMAD client
+nothing in results. Runs the pipeline on a fake NOMAD client
 (tests/nomad_fakes.py), then the schema's normalize."""
+import json
+
 import numpy as np
 import pytest
 
 pytest.importorskip("nomad")
 pytest.importorskip("matid")
 from nomad.datamodel import EntryArchive  # noqa: E402
-from nomad_fakes import A_SI, CONFIG, MATERIALS, FakeClient  # noqa: E402
+from nomad_fakes import (  # noqa: E402
+    A_SI,
+    CONFIG,
+    MATERIALS,
+    FakeClient,
+    run_pipeline,
+)
 
 
 class Logger:
@@ -23,28 +31,21 @@ class Logger:
 
 
 @pytest.fixture(scope="module")
-def entries(tmp_path_factory):
-    from nomad_materials.parsers import MaterialsParserEntryPoint
+def entries():
+    from nomad_materials.data_processing.materials_db.timing import PipelineTimer
 
-    path = tmp_path_factory.mktemp("cfg") / "si.materials.json"
-    path.write_text(CONFIG)
-    parser = MaterialsParserEntryPoint(name="MaterialsParser").load()
-    parser.client = lambda cfg: FakeClient()
-    log = Logger()
+    log, timer = Logger(), PipelineTimer()
     children = {m: EntryArchive() for m in MATERIALS}
-    parser.parse(str(path), EntryArchive(), logger=log, child_archives=children)
+    run_pipeline(json.loads(CONFIG), children, client=FakeClient(), logger=log,
+                 timer=timer)
     for child in children.values():
         child.data.normalize(child, log)
-    return children, log
-
-
-def summary(log):
-    return next(kw for _, e, kw in log.events if e == "pipeline timing summary")
+    return children, log, timer.summary_fields()
 
 
 def test_one_representative_per_cell_source(entries):
-    _, log = entries
-    rep = summary(log)["representative"]
+    *_, s = entries
+    rep = s["representative"]
     assert rep["n_with_nomad_cell"] == 1 and rep["n_with_matid_cell"] == 1
 
 
@@ -52,7 +53,7 @@ def test_one_representative_per_cell_source(entries):
 def test_stored_cell_in_metres(entries, mid):
     """The resolved conventional cell is stored in the data section in SI
     units (metres), fractional positions inside the cell."""
-    children, _ = entries
+    children, *_ = entries
     rs = children[mid].m_to_dict()["data"]["resolved_structure"]   # as stored (SI)
     np.testing.assert_allclose(np.asarray(rs["lattice_vectors"]),
                                np.eye(3) * A_SI * 1e-10, rtol=1e-6, atol=1e-16)
@@ -72,7 +73,7 @@ def test_only_elements_and_one_topology_node_in_results(entries, mid):
     """A MaterialsEntry writes only results.material.elements (periodic-table
     filter) and one topology node (NOMAD's Material card), copied from the
     resolved structure: same cell (metres) and symmetry."""
-    children, _ = entries
+    children, *_ = entries
     results = children[mid].results.m_to_dict()
     assert set(results) == {'material'}
     assert set(results['material']) == {'elements', 'topology'}
@@ -87,11 +88,10 @@ def test_only_elements_and_one_topology_node_in_results(entries, mid):
 
 
 def test_figures_logged_and_counted(entries):
-    children, log = entries
+    children, log, s = entries
     info = [kw for _, e, kw in log.events
             if e == "nearest-neighbour figures attached"]
     assert info == [{"n_figures": 2, "n_materials": 2, "two_hops": False}]
-    s = summary(log)
     assert s["between_stages"]["ego_graphs"]["n_figures"] == 2
     assert s["between_stages"]["write_entries"]["n_entries"] == 2
     for child in children.values():

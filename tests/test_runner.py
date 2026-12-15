@@ -1,6 +1,5 @@
-"""materials_db/runner.py: the pipeline driver without the parser (the code
-the Action uses). The parser is a thin wrapper around it, so both must give
-the same entries."""
+"""materials_db/runner.py: the deployment options, the run config, and
+run_materials, the whole pipeline in one process (the other tests' driver)."""
 import json
 
 import pytest
@@ -23,8 +22,8 @@ def _no_dscribe(monkeypatch):
 def test_options_from_entry_point_dict():
     opts = runner.RunOptions.from_mapping({
         "k": None, "source": "", "api": "", "max_neighbors": "3",
-        "store_knn_config": 0, "name": "MaterialsParser",
-        "mainfile_name_re": r".*\.materials\.json$"})
+        "store_knn_config": 0, "name": "MaterialsAction",
+        "task_queue": "cpu-task"})
     assert opts.k == KNN_K and opts.source == "auto" and opts.api is None
     assert opts.max_neighbors == 3 and opts.store_knn_config is False
     assert opts.default_api == runner.CENTRAL_API
@@ -52,24 +51,7 @@ def _entries(tmp_path):
             for m in json.loads(CONFIG)["material_ids"]}
 
 
-def _data(archives):
-    return {m: a.data.m_to_dict() for m, a in archives.items()}
-
-
-def test_run_materials_equals_parser(tmp_path):
-    from nomad_materials.parsers import MaterialsParserEntryPoint
-
-    # the parser
-    path = tmp_path / "x.materials.json"
-    path.write_text(CONFIG)
-    parser = MaterialsParserEntryPoint(
-        name="MaterialsParser", k=1, cache_dir=str(tmp_path / "c1")).load()
-    parser.client = lambda cfg: FakeClient()
-    parser.make_calc = FakeCalc
-    by_parser = _entries(tmp_path)
-    parser.parse(str(path), EntryArchive(), child_archives=by_parser)
-
-    # the driver alone, as the Action calls it
+def test_run_materials_fills_the_archives(tmp_path):
     opts = runner.RunOptions(k=1, cache_dir=str(tmp_path / "c2"))
     direct = _entries(tmp_path)
     report = runner.run_materials(
@@ -81,10 +63,8 @@ def test_run_materials_equals_parser(tmp_path):
     assert (tmp_path / "c2" / "run").is_dir()          # work dir under key
     assert all(len(a.data.neighbourhood.nearest_neighbors.rank) == 1
                for a in direct.values())
-
-    def strip(d):        # build times differ between the two runs
-        return json.loads(json.dumps(d, default=str),
-                          object_hook=lambda o: {k: v for k, v in o.items()
-                                                 if "built" not in k
-                                                 and k != "selected_at"})
-    assert strip(_data(direct)) == strip(_data(by_parser))
+    # the two materials are each other's only neighbour
+    assert [r["material_id"] for r in
+            direct["Q"].data.neighbourhood.nearest_neighbors.rows()] == ["R"]
+    assert [r["material_id"] for r in
+            direct["R"].data.neighbourhood.nearest_neighbors.rows()] == ["Q"]

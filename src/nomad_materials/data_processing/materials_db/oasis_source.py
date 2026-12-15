@@ -11,7 +11,7 @@ NOMAD server for an Action), read directly: no HTTP, no local copy.
                     like API hits for the same ``required``
 
 Needs NOMAD's infrastructure (Elasticsearch, MongoDB, the files). Inside
-NOMAD processing (parser, Action worker) it is set up already; elsewhere
+NOMAD (the Action worker) it is set up already; elsewhere
 (a script) NomadInternalSource sets it up from nomad.yaml on first use.
 
 Visibility: ``owner=None`` (default) sees every entry of the installation,
@@ -21,7 +21,7 @@ API ('public', 'visible', 'user', ...) can be given instead, with
 ``user_id`` where the owner needs one.
 
 The materials' own entries are never part of the index: neither those of
-the materials parser (EXCLUDED_PARSERS) nor any MaterialsEntry, whoever
+the former materials parser (EXCLUDED_PARSERS) nor any MaterialsEntry, whoever
 wrote it (EXCLUDED_ENTRY_TYPES: the action's archive.json entries). Only the
 calculations the materials are made of are.
 """
@@ -35,7 +35,8 @@ from collections.abc import Iterable, Iterator
 from .local_source import MATERIAL_ID_KEY
 from .nomad_data import ARCHIVE_REQUIRED
 
-# parser_name of the materials parser's own entries (MaterialsEntry)
+# parser_name of the entries of the former materials parser (an installation
+# may still have them)
 EXCLUDED_PARSERS = frozenset({"nomad_materials.parsers:materials_parser_entry_point"})
 # entry_type of every entry with a MaterialsEntry data section (the action's
 # entries are parsed by NOMAD's archive.json parser, so parser_name does not

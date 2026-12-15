@@ -5,7 +5,7 @@ store (layout.MaterialsRoot.records), read by entries.build_entries.
 
 A record holds the representative (its conventional cell as fetched), the
 selection statistics, the sampled entries, and the symmetry analysis of the
-representative (MatID or spglib, as _builder.symmetry_and_topology) with the
+representative (MatID or spglib, as structure_builder.symmetry_and_topology) with the
 conventional-cell JSON for the schema. The symmetry is computed once here,
 so an entry can be rebuilt (whenever its neighbour list changes) without
 analysing the structure again.
@@ -28,7 +28,7 @@ from .representative import Representative
 #   2: free Wyckoff parameters (x, y, z) in topology.symmetry.wyckoff_sets
 #   3: multiplicity, site_symmetry, coordinates, position in the Wyckoff sets
 #   4: symmetry at NOMAD's 0.1 A (was MatID's default 0.4 A), plus parent_*
-#      symmetry at 0.4 A (_builder.SYMMETRY_TOL, PARENT_SYMMETRY_TOL)
+#      symmetry at 0.4 A (structure_builder.SYMMETRY_TOL, PARENT_SYMMETRY_TOL)
 #   5: structure per entry from results.material.topology: the conventional
 #      cell (cell, symmetry, Wyckoff sets) or all from MatID on the original;
 #      the representative's
@@ -46,7 +46,7 @@ def fingerprint(sampled_entry_ids, settings) -> str:
 
 
 class _WarnLogger:
-    """structlog-like logger for _builder, forwarding to a warn callback."""
+    """structlog-like logger for structure_builder, forwarding to a warn callback."""
 
     def __init__(self, warn):
         self._warn = warn
@@ -65,8 +65,8 @@ class _WarnLogger:
 
 def structure_arrays(record: dict) -> dict:
     """numbers / positions (Angstrom) / cell of the representative, as
-    _builder expects them."""
-    from nomad_materials.parsers import _builder as Builder
+    structure_builder expects them."""
+    from . import structure_builder as Builder
 
     s = record["structure"]
     cell = np.asarray(s["cell"], float)
@@ -79,7 +79,7 @@ def make_record(rep: Representative, n_entries_total: int, fp: str, *,
                 engine: str = "auto", source: str = "", built_at: str = "",
                 warn=None) -> dict:
     """The record of one material from its Representative."""
-    from nomad_materials.parsers import _builder as Builder
+    from . import structure_builder as Builder
 
     e, st = rep.entry, rep.stats
     total = max(int(n_entries_total or 0), rep.n_entries)

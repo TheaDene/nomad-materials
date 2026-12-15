@@ -11,7 +11,7 @@ the perimeter, so a neighbour list with cutoff perimeter / 2 around each atom
 of the cell finds all of them.
 
 Command line: scan the representatives stored in pipeline cache dirs
-(``<cache_dir>/<key>/``, as written with the parser's ``cache_dir``):
+(``<cache_dir>/<key>/``, as runner.run_materials writes them):
 
     python -m nomad_materials.data_processing.materials_db.k3_coverage DIR [DIR ...]
 """
