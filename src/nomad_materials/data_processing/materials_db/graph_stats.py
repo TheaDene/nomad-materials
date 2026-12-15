@@ -1,16 +1,17 @@
 """
 Neighbourhood statistics of the kNN graph: in-degree, mutual neighbours and a
 uniqueness category per material. Step 2b of the pipeline (layout.py),
-between neighbours.compute_neighbours and entries.build_entries:
+between neighbours.compute_neighbours and entries.build_entries (entry
+fields under data.neighbourhood_graph):
 
-  knn_in_degree     how many other materials list this one among their k
+  in_degree         how many other materials list this one among their k
                     nearest neighbours
-  knn_has_mutual    at least one of its neighbours lists it back
-  knn_uniqueness    'unique'          in-degree 0
+  has_mutual        at least one of its neighbours lists it back
+  uniqueness        'unique'          in-degree 0
                     'representative'  in-degree >= the 95th-percentile value
                                       of all in-degrees (ties included)
                     'typical'         everything in between
-  knn_mean_similarity_percentile
+  mean_similarity_percentile
                     share (0-100) of the other materials whose mean
                     similarity to their k nearest is strictly lower
                     (similarity_percentiles); plus, once for all, the
@@ -28,7 +29,8 @@ Results go to the graph-stats store next to the neighbour lists (key
 material_id; {"material_id", "in_degree", "has_mutual", "uniqueness",
 "built"}) and the run's summary to graph_stats.json. "built" is the build
 of the neighbour lists the statistics were computed from: build_entries
-copies it into knn_graph_built, so an entry whose knn_built differs (its
+copies it into neighbourhood_graph.list_built, so an entry whose
+neighbourhood.built differs (its
 lists were rebuilt later, e.g. by a per-upload run) has stale statistics.
 """
 from __future__ import annotations
@@ -47,7 +49,7 @@ from .timing import PipelineTimer
 
 # "representative": in-degree >= this percentile of all in-degrees
 REPRESENTATIVE_PERCENTILE = 95.0
-# bins of the knn_mean_similarity histograms: the stored global one (the
+# bins of the mean-similarity histograms: the stored global one (the
 # entries' "Position in the database" figure) and the app's overview widget
 SIMILARITY_BINS = 30
 UNIQUE, TYPICAL, REPRESENTATIVE = "unique", "typical", "representative"
@@ -183,7 +185,9 @@ def compute_graph_stats(root, settings: MaterialsSettings | None = None, *,
                    computed=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     with timer.stage("graph_stats_write", n=len(stats)):
         root.graph_stats(calc.hash).put_many(
-            ({"material_id": m, **s, "built": built} for m, s in stats.items()),
+            ({"material_id": m, **s, "built": built,
+              "list_changed": rows[m].get("changed") or built}
+             for m, s in stats.items()),
             generation=new_generation(), tag=new_tag(), records_per_shard=100_000)
         path = root.graph_stats_meta_path(calc.hash)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

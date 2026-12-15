@@ -54,7 +54,7 @@ def test_entry_point_loads_an_action_on_the_cpu_queue(entry_point):
     assert action.task_queue == TaskQueue.CPU == entry_point.task_queue
     assert action.workflow is MaterialsWorkflow
     from nomad_materials.actions.materials.activities import ACTIVITIES
-    assert action.activities == ACTIVITIES and len(ACTIVITIES) == 10
+    assert action.activities == ACTIVITIES and len(ACTIVITIES) == 11
 
 
 def test_workflow_runs_in_the_temporal_sandbox():

@@ -9,10 +9,18 @@ imports nothing heavy; all I/O and computation happens in activities.py.
     neighbors   compute_neighbors    with the option graph_stats: of ALL
                                      materials in the stores
     graph_stats compute_graph_stats  (skipped without the option)
-    entries     create_upload        once (also records the entry ids)
-                build_entries_chunk  up to max_parallel chunks at once
-    processing  start_processing     then get_processing_status every
-                                     poll_interval_s until done
+    entries     create_upload        once: the run's upload groups (also
+                                     records the entry ids)
+                build_entries_chunk  up to max_parallel chunks at once;
+                start_group_processing
+                                     after each: the upload groups whose
+                                     entries are all written go to NOMAD
+    processing  start_processing     then get_processing_status (starting
+                                     the remaining groups) until every
+                                     group is processed, after the wait the
+                                     last check returned (a tenth of the
+                                     processing time so far, within
+                                     poll_min_interval_s and poll_interval_s)
     finalize    finalize_run
 
 All state is on disk (the run directory), so the history stays small:
@@ -42,6 +50,7 @@ with workflow.unsafe.imports_passed_through():
         MaterialsWorkflowOutput,
         PrepareRunInput,
         ScheduleOptions,
+        StartGroupProcessingInput,
         StartProcessingInput,
     )
 
@@ -126,28 +135,37 @@ class MaterialsWorkflow:
                 CreateUploadInput(run_id=run_id),
                 **activity_options(s, short=True),
             )
+
+            async def start_groups():
+                await workflow.execute_activity(
+                    act.start_group_processing,
+                    StartGroupProcessingInput(run_id=run_id),
+                    **activity_options(s),
+                )
             next_chunk, budget = await self._chunks(
                 act.build_entries_chunk, BuildEntriesChunkInput, run_id,
-                next_chunk, n, budget, s)
+                next_chunk, n, budget, s, after=start_groups)
             if next_chunk < n:
                 self._continue(data, run_id)
             phase = 'processing'
         failed = None
         if phase == 'processing':
+            # these compare and send whole upload groups: long timeouts
             status = await workflow.execute_activity(
                 act.start_processing,
                 StartProcessingInput(run_id=run_id),
-                **activity_options(s, short=True),
+                **activity_options(s),
             )
             polls = 0
             while not status.done:
                 if polls >= MAX_POLLS_PER_HISTORY:
                     self._continue(data, run_id)
-                await workflow.sleep(timedelta(seconds=s.poll_interval_s))
+                await workflow.sleep(timedelta(
+                    seconds=status.wait_s or s.poll_interval_s))
                 status = await workflow.execute_activity(
                     act.get_processing_status,
                     GetProcessingStatusInput(run_id=run_id),
-                    **activity_options(s, short=True),
+                    **activity_options(s),
                 )
                 polls += 1
             failed = status.message if status.failed else None
@@ -190,19 +208,28 @@ class MaterialsWorkflow:
             raise
         return i, budget
 
-    async def _chunks(self, activity, model, run_id, start, n, budget, s):
+    async def _chunks(self, activity, model, run_id, start, n, budget, s,
+                      after=None):
         """``activity`` for the chunks from ``start``, up to max_parallel at
-        once. Returns (next chunk, budget left), all started work finished."""
+        once; ``after()`` (if given) whenever some of them have finished.
+        Returns (next chunk, budget left), all started work finished."""
         pending: list = []
         i = start
+
+        async def settle(at_most: int):
+            nonlocal pending
+            before = len(pending)
+            pending = await self._limit(pending, at_most)
+            if after is not None and len(pending) < before:
+                await after()
         try:
             while i < n and budget > 0:
-                pending = await self._limit(pending, s.max_parallel - 1)
+                await settle(s.max_parallel - 1)
                 pending.append(workflow.start_activity(
                     activity, model(run_id=run_id, chunk_index=i),
                     **activity_options(s)))
                 i, budget = i + 1, budget - 1
-            await self._limit(pending, 0)
+            await settle(0)
         except BaseException:
             for handle in pending:
                 handle.cancel()

@@ -81,8 +81,8 @@ def process(tmp_path, name, mids, cache_dir, extra=None):
 
 
 def nearest(child):
-    return [n.material_id for n in sorted(child.data.nearest_neighbors,
-                                          key=lambda n: n.rank)]
+    return [n["material_id"] for n in sorted(child.data.neighbourhood.nearest_neighbors.rows(),
+                                             key=lambda n: n["rank"])]
 
 
 def figure(child):
@@ -102,9 +102,10 @@ def test_second_file_finds_neighbours_from_the_first(tmp_path):
     assert nearest(second["B1"]) == ["A1"]
     assert nearest(second["B2"]) == ["A2"]
     # neighbour entry ids are the representatives of file 1's materials
-    nb = sorted(second["B1"].data.nearest_neighbors, key=lambda n: n.rank)[0]
-    assert nb.entry_id == first["A1"].data.representative_entry_id
-    assert nb.same_element_set is True
+    nb = sorted(second["B1"].data.neighbourhood.nearest_neighbors.rows(),
+                key=lambda n: n["rank"])[0]
+    assert nb["entry_id"] == first["A1"].data.coverage.representative_entry_id
+    assert nb["same_element_set"] is True
     report = next(kw["data"] for _, e, kw in log.events
                   if e == "materials pipeline done")
     assert report["n_materials_in_store"] == 4

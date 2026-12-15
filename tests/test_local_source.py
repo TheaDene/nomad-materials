@@ -304,8 +304,10 @@ def _parse(tmp_path, name, *, data_dir=None, client=None, config=None):
 
 def _comparable(child):
     d = child.data.m_to_dict()
-    for volatile in ("augmented_at", "knn_built", "knn_config", "figures"):
-        d.pop(volatile, None)
+    d.pop("figures", None)
+    d.get("representative_selection", {}).pop("selected_at", None)
+    for volatile in ("built", "config"):
+        d.get("neighbourhood", {}).pop(volatile, None)
     return d
 
 
@@ -319,8 +321,8 @@ def test_parser_on_local_data_equals_the_api_run(tmp_path, monkeypatch, no_netwo
         assert local[mid].data is not None
         assert _comparable(local[mid]) == _comparable(via_api[mid]), mid
     # R has no NOMAD cell: its cell came from MatID on the local run.system
-    assert local["R"].data.representative_entry_id in MATERIALS["R"]
-    assert local["Q"].data.n_entries == 2
+    assert local["R"].data.coverage.representative_entry_id in MATERIALS["R"]
+    assert local["Q"].data.coverage.n_entries == 2
 
 
 def test_parser_warns_about_what_the_local_data_does_not_have(

@@ -214,15 +214,16 @@ def test_checks_warn_on_bad_multiplicity_and_position():
 # schema mapping
 # --------------------------------------------------------------------------- #
 def test_the_schema_section_takes_the_fields():
-    from nomad_materials.data_processing.materials_db.entries import wyckoff_positions
-    from nomad_materials.schema_packages.materials_schema import (
-        MaterialsEntry,
-        MaterialsWyckoffSet,
+    from nomad_materials.data_processing.materials_db.entries import (
+        wyckoff_positions,
+        wyckoff_positions_section,
     )
+    from nomad_materials.schema_packages.materials_schema import MaterialsEntry
 
     entry = MaterialsEntry()
-    for site in wyckoff_positions(analyse(WURTZITE_SIC)[0]):
-        entry.wyckoff_positions.append(MaterialsWyckoffSet(**site))
+    entry.wyckoff_positions = wyckoff_positions_section(
+        wyckoff_positions(analyse(WURTZITE_SIC)[0]))
+    # one repeated sub-section row per set (the GUI's Wyckoff table)
     rows = entry.m_to_dict()['wyckoff_positions']
     assert [r['label'] for r in rows] == ['2b', '2b']
     for row in rows:

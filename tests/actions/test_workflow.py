@@ -101,7 +101,7 @@ def run_ids(root):
 
 def archives(root, run_id):
     d = root / 'materials' / 'runs' / run_id / 'archives'
-    return sorted(str(p.relative_to(d)) for p in d.glob('*/*.archive.json'))
+    return sorted(str(p.relative_to(d)) for p in d.glob('*/*/*.archive.json'))
 
 
 # --------------------------------------------------------------------------- #
@@ -111,10 +111,10 @@ def test_whole_run_with_parallel_chunks_and_polling(env, tmp_path, max_parallel)
     [(out, _)] = run_workflow(inp())
     assert out.n_materials == 2 and out.n_entries == 2 and out.n_failures == 0
     (run_id,) = run_ids(tmp_path)
-    assert out.run_id == run_id and out.upload_id == uploads.created[0]
+    assert out.run_id == run_id and out.upload_ids == uploads.created
     assert archives(tmp_path, run_id) == [
-        'chunk-00000/Q.archive.json',
-        'chunk-00001/R.archive.json',
+        'group-00000/Q/Q.archive.json',
+        'group-00000/R/R.archive.json',
     ]
     assert uploads.processed == uploads.created  # processed once
 
@@ -163,20 +163,42 @@ def test_failed_run_is_resumed_by_its_run_id(env, tmp_path, monkeypatch):
     assert out.run_id == run_id and out.n_entries == 2
     assert run_ids(tmp_path) == [run_id]
     assert archives(tmp_path, run_id) == [
-        'chunk-00000/Q.archive.json',
-        'chunk-00001/R.archive.json',
+        'group-00000/Q/Q.archive.json',
+        'group-00000/R/R.archive.json',
     ]
+
+
+def test_groups_go_to_nomad_while_entries_are_written(env, tmp_path):
+    """Two upload groups, one chunk each: the first group is sent after the
+    first chunk is written (start_group_processing), before the processing
+    phase; both are processed once."""
+    from nomad_materials.actions.materials.run_state import group_of
+
+    n = 8
+    assert group_of('Q', n) != group_of('R', n)
+    uploads = env(tmp_path, upload_groups=n)
+    [(out, events)] = run_workflow(inp())
+    assert out.n_entries == 2 and out.n_sent == 2
+    assert sorted(uploads.processed) == sorted(uploads.created)
+    assert len(uploads.created) == 2
+    (run_id,) = run_ids(tmp_path)
+    proc = tmp_path / 'materials' / 'runs' / run_id / 'processing'
+    first = json.loads(sorted(proc.glob('*.json'))[0].read_text())
+    phase = json.loads((proc.parent / 'processing.json').read_text())
+    assert first['requested'] <= phase['started']
 
 
 def test_failed_upload_processing_fails_the_run_after_finalizing(env, tmp_path):
     uploads = env(tmp_path)
-    real = uploads.add_and_process
+    real = uploads.update_and_process
 
-    def fail(upload_id, directory):
-        real(upload_id, directory)
-        uploads.uploads[upload_id].update(processing=False, status='FAILURE')
+    def fail(upload_id, directory, delete):
+        real(upload_id, directory, delete)
+        uploads.ends += 1
+        uploads.uploads[upload_id].update(processing=False, status='FAILURE',
+                                          complete_epoch=uploads.ends)
 
-    uploads.add_and_process = fail
+    uploads.update_and_process = fail
     [(err, _)] = run_workflow(inp())
     assert isinstance(err, WorkflowFailureError)
     assert isinstance(err.cause, ApplicationError)

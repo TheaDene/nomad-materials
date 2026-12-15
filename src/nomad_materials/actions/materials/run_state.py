@@ -5,8 +5,14 @@ Plain Python (no Temporal), so it can be tested on its own.
     <runs>/<run_id>/
       config.json              run input + deployment options + config_hash;
                                written LAST by prepare_run (= prepared)
-      chunks/<i>.json          material_ids of chunk i
+      chunks/<i>.json          material_ids of chunk i (sorted by upload
+                               group, so a group is complete early)
+      groups.json              upload group -> {upload_id, chunks}: the
+                               groups the run writes to, and which chunks
+                               hold their materials
       stale.json               neighbor lists invalidated by the pruning
+      removed.json             materials the pruning removed: their entries
+                               are deleted from their upload group
       fetch/<i>/               fetch work directory of chunk i (fetched
                                archives, MatID structures);
       fetch/<i>/fetch.json     fetch result (= chunk i fetched)
@@ -14,11 +20,18 @@ Plain Python (no Temporal), so it can be tested on its own.
       neighbors.json           neighbor report (= neighbors computed)
       graph_stats.json         graph statistics summary, or skipped
                                (= graph statistics computed)
-      upload.json              {"upload_id", "created"}: the upload id is
-                               chosen and written BEFORE the upload exists
-      archives/chunk-<i>/      <material_id>.archive.json, the upload's files
+      upload.json              {"created", "locations"}: the run's group
+                               uploads exist, entry ids recorded
+      archives/group-<g>/<material_id>/<material_id>.archive.json
+                               the files for upload group g: one folder per
+                               material, so NOMAD counts no other material's
+                               file as part of an entry (its aux files, its
+                               hash). Files identical to the upload's are
+                               removed before the group is processed.
       entries/<i>.json         built entries of chunk i (= chunk i written)
-      processing.json          upload processing started / finished
+      processing/<g>.json      processing of group g requested / started /
+                               finished
+      processing.json          processing phase started / all groups finished
       failures/<stage>-<i>.jsonl   per activity; finalize_run merges them
       failures.jsonl           all failures of the run
       timing/<activity>.json   timing summary + per-item times per activity call
@@ -26,6 +39,14 @@ Plain Python (no Temporal), so it can be tested on its own.
 
 Every file is written to ``.<name>.tmp`` and renamed, so a file that exists
 is complete; a done marker is written after everything it marks.
+
+Upload groups: the entries do not go into an upload of the run but into
+``upload_groups`` fixed uploads, shared by all runs. A material always goes
+into the same one (group_of: a hash of its id) at the same path
+(mainfile), so it keeps its entry id; a later run sends only the files
+that changed, and NOMAD processes (and re-indexes) only the groups that got
+one. The upload ids follow from collection name, number of groups and group
+(group_upload_id): changing either moves every material to new uploads.
 """
 from __future__ import annotations
 
@@ -40,8 +61,9 @@ from pathlib import Path
 # retries are not (a resumed run may use other values).
 RESULT_OPTIONS = ("symmetry_engine", "knn_descriptor", "max_neighbors",
                   "store_knn_config", "entry_url", "source", "api", "data_dir",
-                  "cache_dir", "k", "species", "chunk_size", "graph_stats")
-ARCHIVES_PREFIX = "chunk-"
+                  "cache_dir", "k", "species", "chunk_size", "graph_stats",
+                  "upload_groups", "upload_collection")
+GROUP_PREFIX = "group-"
 
 
 class RunConfigError(Exception):
@@ -82,14 +104,26 @@ def config_hash(run_config: dict, options: dict) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def upload_id_of(run_id: str) -> str:
-    """The upload id of a run, fixed before the upload exists: a retry or
-    resume finds the same upload instead of creating a second one. 22
-    url-safe characters, like NOMAD's own ids."""
+def group_of(material_id: str, n_groups: int) -> int:
+    """The upload group of a material: fixed for a number of groups."""
+    digest = hashlib.sha256(material_id.encode()).digest()
+    return int.from_bytes(digest[:8], "big") % n_groups
+
+
+def group_upload_id(collection: str, n_groups: int, group: int) -> str:
+    """The id of an upload group, fixed before the upload exists (22
+    url-safe characters, like NOMAD's own ids)."""
     import base64
 
-    digest = hashlib.sha256(f"nomad-materials-run:{run_id}".encode()).digest()
+    digest = hashlib.sha256(
+        f"nomad-materials-group:{collection}:{n_groups}:{group}".encode()).digest()
     return base64.urlsafe_b64encode(digest).decode()[:22]
+
+
+def mainfile(material_id: str) -> str:
+    """Path of a material's archive in its upload group (the entry's
+    mainfile): alone in its own folder, see the module docstring."""
+    return f"{material_id}/{material_id}.archive.json"
 
 
 class RunDir:
@@ -134,12 +168,23 @@ class RunDir:
     def archives_dir(self) -> Path:
         return self.path / "archives"
 
-    def archives_chunk(self, i: int) -> Path:
-        return self.archives_dir / f"{ARCHIVES_PREFIX}{i:05d}"
+    def archives_group(self, group: int) -> Path:
+        return self.archives_dir / f"{GROUP_PREFIX}{group:05d}"
 
-    def mainfile(self, i: int, material_id: str) -> str:
-        """Path of a material's archive in the upload (the entry's mainfile)."""
-        return f"{ARCHIVES_PREFIX}{i:05d}/{material_id}.archive.json"
+    @property
+    def groups_file(self) -> Path:
+        return self.path / "groups.json"
+
+    def groups(self) -> dict[int, dict]:
+        """group -> {"upload_id", "chunks"}"""
+        return {int(g): v for g, v in (read_json(self.groups_file) or {}).items()}
+
+    @property
+    def removed_file(self) -> Path:
+        return self.path / "removed.json"
+
+    def group_processing_file(self, group: int) -> Path:
+        return self.path / "processing" / f"{group}.json"
 
     def entries_done(self, i: int) -> Path:
         return self.path / "entries" / f"{i}.json"
@@ -185,8 +230,9 @@ class RunDir:
             raise RunConfigError(f"run {self.run_id} has no chunk {i}")
         return ids
 
-    def upload_id(self) -> str | None:
-        return (read_json(self.upload_file) or {}).get("upload_id")
+    def upload_ids(self) -> list[str]:
+        """The upload of every group the run writes to."""
+        return [g["upload_id"] for _, g in sorted(self.groups().items())]
 
     def position(self) -> tuple[str, int]:
         """(phase, first chunk of that phase not done) from the done markers:

@@ -96,18 +96,23 @@ class Node:
 def node_from_entry(m, entry_id: str | None = None, descriptor: str | None = None
                     ) -> Node:
     """MaterialsEntry -> Node; neighbours of the primary descriptor
-    (knn_descriptor, else all rows) in rank order."""
-    desc = descriptor or m.knn_descriptor
-    rows = [n for n in (m.nearest_neighbors or [])
-            if n.material_id and (desc is None or n.descriptor in (None, desc))]
-    rows.sort(key=lambda n: n.rank or 0)
+    (neighbourhood.descriptor, else all rows) in rank order."""
+    hood = m.neighbourhood
+    desc = descriptor or (hood.descriptor if hood is not None else None)
+    table = (hood.nearest_neighbors.rows()
+             if hood is not None and hood.nearest_neighbors is not None else [])
+    rows = [n for n in table
+            if n.get('material_id') and (desc is None
+                                         or n.get('descriptor') in (None, desc))]
+    rows.sort(key=lambda n: n.get('rank') or 0)
     return Node(
         material_id=m.material_id, formula=m.formula, space_group=m.space_group,
-        space_group_number=m.space_group_number, n_entries=m.n_entries,
+        space_group_number=m.space_group_number,
+        n_entries=m.coverage.n_entries if m.coverage is not None else None,
         elements=tuple(sorted(m.elements)) if m.elements is not None else None,
         entry_id=entry_id,
-        neighbours=[(n.material_id, float(n.similarity or 0.0),
-                     n.same_element_set) for n in rows])
+        neighbours=[(n['material_id'], float(n.get('similarity') or 0.0),
+                     n.get('same_element_set')) for n in rows])
 
 
 # --------------------------------------------------------------------------- #

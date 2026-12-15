@@ -1,0 +1,63 @@
+{
+ "run_id": "dd93efbe-dcc9-4f49-81b8-68655f7b8d29",
+ "n_materials": 89,
+ "n_computed": 0,
+ "options": {
+  "chunk_size": 100,
+  "compute_processes": 4,
+  "max_parallel": 1,
+  "upload_groups": 4,
+  "upload_collection": "test",
+  "max_parallel_uploads": 4,
+  "cache_dir": "/home/tdenell/old-laptop-home/NOMAD/nomad-FAIR/.volumes/fs/actions/artifacts/materials/stores-oasis"
+ },
+ "activity_seconds": {
+  "build_entries_chunk": 0.8,
+  "compute_chunk": 0.146,
+  "compute_graph_stats": 0.006,
+  "compute_neighbors": 0.049,
+  "fetch_chunk": 0.435,
+  "prepare_run": 0.009
+ },
+ "nomad_wall_s": 22.42,
+ "groups": {
+  "0": {
+   "n_sent": 31,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 20.8
+  },
+  "1": {
+   "n_sent": 19,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 22.39
+  },
+  "2": {
+   "n_sent": 22,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 22.42
+  },
+  "3": {
+   "n_sent": 17,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 19.23
+  }
+ },
+ "per_entry_median_ms": {
+  "parser executed": 4.7,
+  "MetainfoNormalizer": 3.2,
+  "entry metadata saved": 9.1,
+  "entry metadata indexed": 20.0,
+  "timestamp_to_done": 74.0
+ },
+ "archive_bytes_median": 86089,
+ "search_quantities_median": 64,
+ "search_quantities_bytes_median": 37773,
+ "files_per_entry_max": 1,
+ "entries_with_warnings": 0,
+ "n_entries_of_this_run": 0,
+ "n_entries_reprocessed_later": 89
+}

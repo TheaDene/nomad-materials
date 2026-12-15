@@ -3,19 +3,21 @@
 (next to the ego graph, ego_graph.py), from the full run's graph statistics
 (graph_stats.py):
 
-  histogram   knn_mean_similarity of all materials (graph_stats.json, the
-              same SIMILARITY_BINS equal bins over min..max as the app's
-              overview widget without filters), compact, with a vertical
+  histogram   neighbourhood.mean_similarity of all materials
+              (graph_stats.json, the same SIMILARITY_BINS equal bins over
+              min..max as the app's overview widget without filters),
+              compact, with a vertical
               line at this material's value
   heading     "Its neighbourhood is more similar than X % of materials."
-              (knn_mean_similarity_percentile, rounded); this material's
-              bin highlighted
+              (neighbourhood_graph.mean_similarity_percentile, rounded);
+              this material's bin highlighted
   tiles       three key figures, each label / large value / note: mean
               similarity (and percentile), "Listed as a neighbour by N
               materials", uniqueness
 
 Only shown when the statistics are current: the entry's neighbour list and
-the statistics come from the same build (knn_built == knn_graph_built).
+the statistics come from the same build
+(neighbourhood.built == neighbourhood_graph.list_built).
 Otherwise the figure holds only STALE_TEXT.
 
 Like the ego graph: a plain dict, no text colours (the GUI's light/dark
@@ -36,8 +38,9 @@ BAR_COLOUR = "rgba(128,128,128,0.55)"
 def is_current(data) -> bool:
     """Graph statistics of this entry exist and belong to the build of its
     neighbour list."""
-    return bool(data.knn_graph_built) and data.knn_built == data.knn_graph_built \
-        and data.knn_mean_similarity is not None
+    hood, graph = data.neighbourhood, data.neighbourhood_graph
+    return (hood is not None and graph is not None and bool(graph.list_built)
+            and hood.built == graph.list_built and hood.mean_similarity is not None)
 
 
 def position_sentence(percentile) -> str | None:
@@ -50,15 +53,16 @@ def position_sentence(percentile) -> str | None:
 def tiles(data, k: int = KNN_K) -> list[tuple[str, str, str]]:
     """(label, value, note) of the three key-figure tiles."""
     out = []
-    pct = data.knn_mean_similarity_percentile
+    graph = data.neighbourhood_graph
+    pct = graph.mean_similarity_percentile
     out.append((f"Mean Similarity to the {k} Nearest",
-                f"{float(data.knn_mean_similarity):.3f}",
+                f"{float(data.neighbourhood.mean_similarity):.3f}",
                 f"More similar than {round(float(pct))} %" if pct is not None else ""))
-    n = data.knn_in_degree
+    n = graph.in_degree
     out.append(("Listed as a Neighbour by",
                 str(int(n)) if n is not None else "–",
                 "Material" if n == 1 else "Materials"))
-    u = data.knn_uniqueness
+    u = graph.uniqueness
     note = UNIQUENESS_LABELS.get(u, "")
     out.append(("Uniqueness", (u or "–").capitalize(),
                 note.replace(": ", ":<br>", 1)))
@@ -102,7 +106,7 @@ def position_figure(data, histogram: dict | None, k: int = KNN_K) -> dict:
     edges, counts = histogram["edges"], histogram["counts"]
     centres = [round((a + b) / 2, 6) for a, b in zip(edges[:-1], edges[1:])]
     width = edges[1] - edges[0]
-    value = float(data.knn_mean_similarity)
+    value = float(data.neighbourhood.mean_similarity)
     # this material's bin in the marker colour
     own = min(range(len(counts)), key=lambda i: abs(centres[i] - value))
     colours = [MARKER_COLOUR if i == own else BAR_COLOUR for i in range(len(counts))]
@@ -111,7 +115,7 @@ def position_figure(data, histogram: dict | None, k: int = KNN_K) -> dict:
     shapes = [{"type": "line", "xref": "x", "yref": "y", "x0": value, "x1": value,
                "y0": 0, "y1": top, "line": {"color": MARKER_COLOUR, "width": 2}}]
     annotations = []
-    heading = position_sentence(data.knn_mean_similarity_percentile)
+    heading = position_sentence(data.neighbourhood_graph.mean_similarity_percentile)
     if heading:
         annotations.append({"text": f"<b>{heading}</b>", "xref": "paper",
                             "yref": "paper", "x": HIST_X[0], "y": 1,

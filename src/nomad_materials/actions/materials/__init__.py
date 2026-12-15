@@ -2,9 +2,10 @@
 activities, workflows, models}.py; entry point ``materials_action``).
 
 ``MaterialsAction`` runs the materials pipeline (materials_db/runner.py) on a
-Temporal CPU worker and writes one Materials entry per material_id into a new
-upload. It replaces the parser (parsers/) once the side-by-side comparison
-passes; see ACTION_PLAN.md. The workflow and the activities are imported in
+Temporal CPU worker and writes one Materials entry per material_id into the
+action's fixed upload groups (run_state.py), shared by all runs. It
+replaces the parser (parsers/) once the side-by-side comparison passes; see
+ACTION_PLAN.md. The workflow and the activities are imported in
 ``load()`` only.
 """
 from nomad.actions import TaskQueue
@@ -45,6 +46,28 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
                     'every list (cost grows with the whole store, not the run). '
                     'False: only the lists of the run\'s materials are computed '
                     'and these quantities stay empty.',
+    )
+    # --- where the entries go ---------------------------------------------- #
+    upload_groups: int = Field(
+        400, ge=1,
+        description='Number of fixed uploads the entries are spread over, shared '
+                    'by all runs: a material always goes into the same one, at the '
+                    'same path, and keeps its entry id. A run sends only the files '
+                    'that changed; NOMAD processes those and re-indexes the groups '
+                    'that got one (all entries of such a group). Aim at about '
+                    '10,000 materials per group (400 for 4 million). Do not change '
+                    'it later: every material would move to new uploads.',
+    )
+    upload_collection: str = Field(
+        'materials',
+        description='Name of the set of upload groups (part of their ids and '
+                    'names). Another name gives a separate set, e.g. for tests.',
+    )
+    max_parallel_uploads: int = Field(
+        4, ge=1,
+        description='Upload groups NOMAD processes at the same time for one run. '
+                    'A group is handed to NOMAD as soon as all its entries are '
+                    'written, while the others are still being built.',
     )
     # --- how a run is cut up and scheduled --------------------------------- #
     chunk_size: int = Field(
@@ -115,7 +138,16 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
     )
     poll_interval_s: int = Field(
         30, ge=1,
-        description='Seconds between two checks of the upload processing.',
+        description='Longest wait between two checks of the upload processing, '
+                    'seconds. The wait is a tenth of the time the processing '
+                    'has run so far, within poll_min_interval_s and this: the '
+                    'run notices the end of a short processing within seconds, '
+                    'of a long one within 10 % of its duration.',
+    )
+    poll_min_interval_s: int = Field(
+        2, ge=1,
+        description='Shortest wait between two checks of the upload processing, '
+                    'seconds.',
     )
 
     @model_validator(mode='after')
@@ -155,5 +187,6 @@ materials_action = MaterialsActionEntryPoint(
     name='MaterialsAction',
     description='Runs the materials pipeline for a list of material_ids (entries '
                 'from NOMAD, representative structure, MBTR, nearest neighbors) '
-                'and writes one Materials entry per material_id into a new upload.',
+                'and writes one Materials entry per material_id into fixed upload '
+                'groups (only the entries that changed are processed again).',
 )

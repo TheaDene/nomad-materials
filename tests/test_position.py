@@ -76,13 +76,20 @@ def test_histogram_of_one_value_is_a_narrow_bin_around_it():
 # the figure and its staleness
 # --------------------------------------------------------------------------- #
 def entry(**kw):
-    from nomad_materials.schema_packages.materials_schema import MaterialsEntry
+    from nomad_materials.schema_packages.materials_schema import (
+        MaterialsEntry,
+        Neighbourhood,
+        NeighbourhoodGraph,
+    )
 
-    values = dict(knn_built="B1", knn_graph_built="B1", knn_mean_similarity=0.81,
-                  knn_mean_similarity_percentile=72.4, knn_uniqueness="typical",
-                  knn_in_degree=7, knn_has_mutual=True)
+    values = dict(built="B1", list_built="B1", mean_similarity=0.81,
+                  mean_similarity_percentile=72.4, uniqueness="typical",
+                  in_degree=7, has_mutual=True)
     values.update(kw)
-    return MaterialsEntry(**values)
+    hood = Neighbourhood(**{k: values[k] for k in ("built", "mean_similarity")})
+    graph = NeighbourhoodGraph(**{k: v for k, v in values.items()
+                                  if k not in ("built", "mean_similarity")})
+    return MaterialsEntry(neighbourhood=hood, neighbourhood_graph=graph)
 
 
 HIST = similarity_histogram([0.2, 0.5, 0.81, 0.9, 0.95])
@@ -111,9 +118,9 @@ def test_current_statistics_show_histogram_line_sentence_and_facts():
 
 
 @pytest.mark.parametrize("kw", [
-    {"knn_built": "B2"},                         # list rebuilt after the full run
-    {"knn_graph_built": None},                   # no full run yet
-    {"knn_mean_similarity": None},
+    {"built": "B2"},                         # list rebuilt after the full run
+    {"list_built": None},                   # no full run yet
+    {"mean_similarity": None},
 ])
 def test_stale_or_missing_statistics_show_only_the_note(kw):
     fig = position_figure(entry(**kw), HIST)
@@ -125,7 +132,7 @@ def test_no_histogram_is_shown_as_pending():
 
 
 def test_singular_neighbour_count_and_no_mutual_tile():
-    t = tiles(entry(knn_in_degree=1, knn_has_mutual=False))
+    t = tiles(entry(in_degree=1, has_mutual=False))
     assert t[1] == ("Listed as a Neighbour by", "1", "Material")
     assert "Has Mutually Similar Materials" not in texts(position_figure(entry(), HIST))
 
@@ -134,7 +141,7 @@ def test_singular_neighbour_count_and_no_mutual_tile():
 def test_every_figure_sets_all_axes(current):
     # the GUI keeps layout keys of the previously shown figure: both
     # figures must say whether each axis is visible
-    fig = position_figure(entry(knn_built="B1" if current else "B2"), HIST)
+    fig = position_figure(entry(built="B1" if current else "B2"), HIST)
     ego = ego_graph_figure("c", nodes(), k=KNN_K)
     for f in (fig, ego):
         for axis in ("xaxis", "yaxis", "xaxis2", "yaxis2"):

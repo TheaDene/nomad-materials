@@ -23,17 +23,12 @@ from nomad_materials.data_processing.materials_db.layout import KNN_K
 
 entry_schema = 'nomad_materials.schema_packages.materials_schema.MaterialsEntry'
 
-# NOTE: only quantities that the parser actually
-# populates are exposed as columns / menu items here. Planned quantities that
-# exist in the schema but are not filled yet (band gaps, metal_fraction,
-# author/upload/code coverage, is_scan_type, n_entries_after_filter,
-# n_dense_bins, ...) are deliberately left out until a data source exists,
-# so the GUI never shows permanently empty facets.
+# NOTE: only quantities that the parser actually populates are exposed as
+# columns / menu items here (the schema itself has no never-filled ones).
 #
-# The kNN neighbour table (data.nearest_neighbors) is NOT exposed here: it is a
-# repeating sub-section, so its fields are non-scalar and cannot be faceted --
-# the same constraint that applies to wyckoff_positions.wyckoff_letter. The
-# facetable projection of it is the flat knn_* summary quantities below.
+# The kNN neighbour table (data.nearest_neighbors) is NOT exposed here: it is
+# a table of lists, which NOMAD does not index and so cannot be faceted. The
+# facetable projection of it is the single values of data.neighbourhood.
 
 NEIGHBOURHOOD_TITLE = f'Neighbourhood similarity (mean of {KNN_K} nearest)'
 NEIGHBOURHOOD_DESCRIPTION = (
@@ -128,32 +123,32 @@ MATERIALS = AppEntryPoint(
                 selected=False,
             ),
             Column(
-                quantity=f'data.n_entries#{entry_schema}',
+                quantity=f'data.coverage.n_entries#{entry_schema}',
                 label='Entries',
                 selected=True,
             ),
             Column(
-                quantity=f'data.representative_mode#{entry_schema}',
+                quantity=f'data.representative_selection.mode#{entry_schema}',
                 label='Representative mode',
                 selected=False,
             ),
             Column(
-                quantity=f'data.n_entries_clustered#{entry_schema}',
+                quantity=f'data.representative_selection.n_entries_clustered#{entry_schema}',
                 label='Entries clustered',
                 selected=False,
             ),
             Column(
-                quantity=f'data.rep_mean_similarity#{entry_schema}',
+                quantity=f'data.representative_selection.mean_similarity#{entry_schema}',
                 label='Representative similarity',
                 selected=False,
             ),
             Column(
-                quantity=f'data.knn_nearest_similarity#{entry_schema}',
+                quantity=f'data.neighbourhood.nearest_similarity#{entry_schema}',
                 label='Similarity to closest material',
                 selected=False,
             ),
             Column(
-                quantity=f'data.knn_same_elements#{entry_schema}',
+                quantity=f'data.neighbourhood.same_elements#{entry_schema}',
                 label='Neighbours with same elements',
                 selected=False,
             ),
@@ -163,7 +158,8 @@ MATERIALS = AppEntryPoint(
                 selected=True,
             ),
         ],
-        pagination=Pagination(order_by=f'data.n_entries#{entry_schema}', order='desc'),
+        pagination=Pagination(order_by=f'data.coverage.n_entries#{entry_schema}',
+                              order='desc'),
         # no link inside a table cell is possible: the closest material opens
         # from a row action (path without the schema suffix, as the search
         # hits carry data quantities)
@@ -171,7 +167,7 @@ MATERIALS = AppEntryPoint(
             actions=RowActions(
                 items=[
                     RowActionURL(
-                        path='data.knn_nearest_url',
+                        path='data.neighbourhood.nearest_url',
                         description='Open closest material',
                     )
                 ]
@@ -201,7 +197,7 @@ MATERIALS = AppEntryPoint(
                         MenuItemTerms(quantity=f'data.space_group#{entry_schema}'),
                         MenuItemTerms(
                             title='Parent space group (0.4 Å)',
-                            quantity=f'data.parent_space_group#{entry_schema}',
+                            quantity=f'data.parent_symmetry.space_group#{entry_schema}',
                         ),
                         MenuItemTerms(quantity=f'data.crystal_system#{entry_schema}'),
                         MenuItemTerms(quantity=f'data.bravais_lattice#{entry_schema}'),
@@ -216,7 +212,7 @@ MATERIALS = AppEntryPoint(
                     items=[
                         MenuItemHistogram(
                             title=NEIGHBOURHOOD_TITLE,
-                            x=f'data.knn_mean_similarity#{entry_schema}',
+                            x=f'data.neighbourhood.mean_similarity#{entry_schema}',
                             n_bins=SIMILARITY_BINS,
                         ),
                         # graph statistics: only set after a full run over
@@ -226,7 +222,7 @@ MATERIALS = AppEntryPoint(
                         MenuItemTerms(
                             title=f'How often other materials list it among their '
                                   f'{KNN_K} nearest',
-                            quantity=f'data.knn_uniqueness#{entry_schema}',
+                            quantity=f'data.neighbourhood_graph.uniqueness#{entry_schema}',
                             show_input=False,
                             options={value: MenuItemOption(label=label)
                                      for value, label in UNIQUENESS_LABELS.items()},
@@ -234,7 +230,7 @@ MATERIALS = AppEntryPoint(
                         MenuItemHistogram(
                             title=f'Number of materials listing it among their '
                                   f'{KNN_K} nearest',
-                            x=f'data.knn_in_degree#{entry_schema}',
+                            x=f'data.neighbourhood_graph.in_degree#{entry_schema}',
                         ),
                     ],
                 ),
@@ -268,7 +264,7 @@ MATERIALS = AppEntryPoint(
                     'type': 'histogram',
                     'title': 'Entries per material',
                     'x': {
-                        'search_quantity': f'data.n_entries#{entry_schema}',
+                        'search_quantity': f'data.coverage.n_entries#{entry_schema}',
                         'title': 'Entries per material',
                         'scale': 'log',
                     },
@@ -280,7 +276,7 @@ MATERIALS = AppEntryPoint(
                     'description': NEIGHBOURHOOD_DESCRIPTION,
                     'x': {
                         'search_quantity': (
-                            f'data.knn_mean_similarity#{entry_schema}'
+                            f'data.neighbourhood.mean_similarity#{entry_schema}'
                         ),
                         'title': 'Mean similarity',
                     },

@@ -10,7 +10,12 @@ knn_blocked); tests/test_knn_pool.py checks it.
 
 Results go to the neighbours store (key material_id):
   {"material_id", "neighbours": [[material_id, d2, cosine], ...] by rank,
-   "k", "built", "descriptor_hash"}
+   "k", "built", "changed", "descriptor_hash"}
+"built" identifies the build that wrote the list (the same for all lists of
+one build: graph_stats.py checks it); "changed" is the build in which the
+list's content last changed (a list that a new build finds equal keeps its
+earlier values and "changed"). Entries carry "changed" (knn_built), so an
+entry whose list did not change stays identical.
 and the run's settings to knn.json next to it.
 """
 from __future__ import annotations
@@ -70,13 +75,37 @@ def plan(store, settings: MaterialsSettings, state=None):
                              state=state), limit
 
 
-def neighbour_records(nb: Neighbours, descriptor_hash: str,
-                      built: str) -> Iterable[dict]:
+# relative tolerance under which a recomputed distance or similarity counts
+# as unchanged (the same inputs give the same floats up to summation order)
+SAME_VALUE_RTOL = 1e-9
+
+
+def same_list(new: list, old: list) -> bool:
+    """Same neighbours in the same order with the same values (up to
+    SAME_VALUE_RTOL)."""
+    return len(new) == len(old) and all(
+        a[0] == b[0] and all(abs(x - y) <= SAME_VALUE_RTOL * max(1.0, abs(y))
+                             for x, y in zip(a[1:], b[1:]))
+        for a, b in zip(new, old))
+
+
+def neighbour_records(nb: Neighbours, descriptor_hash: str, built: str,
+                      previous: dict | None = None) -> Iterable[dict]:
+    """Store rows of ``nb``. A list equal to its ``previous`` row (same k
+    and descriptor) keeps that row's values and "changed" stamp."""
+    previous = previous or {}
     for i, m in enumerate(nb.ids.tolist()):
         row = [[str(nb.nbr[i, j]), float(nb.d2[i, j]), float(nb.cos[i, j])]
                for j in range(nb.k) if nb.nbr[i, j] != EMPTY]
+        changed = built
+        old = previous.get(m)
+        if (old and old.get("k") == nb.k
+                and old.get("descriptor_hash") == descriptor_hash
+                and same_list(row, old.get("neighbours") or [])):
+            row = old["neighbours"]
+            changed = old.get("changed") or old.get("built") or built
         yield {"material_id": m, "neighbours": row, "k": nb.k, "built": built,
-               "descriptor_hash": descriptor_hash}
+               "changed": changed, "descriptor_hash": descriptor_hash}
 
 
 def compute_neighbours(root, settings: MaterialsSettings | None = None, *,
@@ -183,8 +212,11 @@ def write_neighbours(root: MaterialsRoot, calc, settings: MaterialsSettings,
     from datetime import datetime, timezone
     built = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     with timer.stage("knn_write", n=len(nb.ids)):
-        root.neighbours(calc.hash).put_many(
-            neighbour_records(nb, calc.hash, built), generation=new_generation(),
+        store = root.neighbours(calc.hash)
+        previous = store.get_many(nb.ids.tolist())
+        store.put_many(
+            neighbour_records(nb, calc.hash, built, previous),
+            generation=new_generation(),
             tag=new_tag(), records_per_shard=100_000)
         meta = {"k": settings.k, "metric": "cosine", "ranking": "euclidean",
                 "built": built, "descriptors": [DESCRIPTOR],

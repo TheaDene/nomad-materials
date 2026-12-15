@@ -151,9 +151,11 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
 
 class MaterialsWorkflowOutput(BaseModel):
     run_id: RunId
-    upload_id: str | None = None
+    upload_ids: list[str] = Field(default_factory=list)   # the run's upload groups
     n_materials: int = 0
-    n_entries: int = 0
+    n_entries: int = 0             # entries the run wrote (changed or not)
+    n_sent: int = 0                # of which changed: sent to NOMAD
+    n_deleted: int = 0             # entries of removed materials, deleted
     n_failed_entries: int = 0      # processed by NOMAD with an error
     n_failures: int = 0
     failures_file: str | None = None
@@ -203,6 +205,10 @@ class StartProcessingInput(RunInput):
     pass
 
 
+class StartGroupProcessingInput(RunInput):
+    pass
+
+
 class GetProcessingStatusInput(RunInput):
     pass
 
@@ -215,8 +221,8 @@ class FinalizeRunInput(RunInput):
 # activity outputs (small: counts and states only)
 # --------------------------------------------------------------------------- #
 class CreateUploadOutput(BaseModel):
-    upload_id: str
-    created: bool = False          # False: it existed already (retry, resume)
+    n_uploads: int = 0             # upload groups of the run
+    n_created: int = 0             # of which new (the others existed already)
 
 
 class ScheduleOptions(BaseModel):
@@ -232,6 +238,7 @@ class ScheduleOptions(BaseModel):
     retry_initial_interval_s: float = Field(60.0, gt=0)
     retry_max_interval_s: float = Field(1800.0, gt=0)
     poll_interval_s: int = Field(30, ge=1)
+    poll_min_interval_s: int = Field(2, ge=1)
 
 
 class PrepareRunOutput(BaseModel):
@@ -257,3 +264,6 @@ class GetProcessingStatusOutput(BaseModel):
     failed: bool = False
     n_entries: int = 0
     message: str = ''
+    # seconds until the next check (a tenth of the time processing has run so
+    # far, within poll_min_interval_s..poll_interval_s); 0: use poll_interval_s
+    wait_s: float = 0.0

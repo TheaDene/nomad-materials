@@ -79,11 +79,11 @@ def test_run_materials_equals_parser(tmp_path):
 
     assert report["n_materials"] == 2
     assert (tmp_path / "c2" / "run").is_dir()          # work dir under key
-    assert all(len(a.data.nearest_neighbors) == 1 for a in direct.values())
+    assert all(len(a.data.neighbourhood.nearest_neighbors.rank) == 1 for a in direct.values())
 
     def strip(d):        # build times differ between the two runs
         return json.loads(json.dumps(d, default=str),
                           object_hook=lambda o: {k: v for k, v in o.items()
                                                  if "built" not in k
-                                                 and k != "augmented_at"})
+                                                 and k != "selected_at"})
     assert strip(_data(direct)) == strip(_data(by_parser))

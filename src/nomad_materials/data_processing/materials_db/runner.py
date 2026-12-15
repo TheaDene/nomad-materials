@@ -247,11 +247,13 @@ def lists_to_compute(root, settings, report, stale, log, timer) -> set:
     return (ids - keep) | set(stale)
 
 
-def prune(root, settings, ids, client, make_calc, log, warn, timer) -> set:
+def prune(root, settings, ids, client, make_calc, log, warn, timer, *,
+          removed: set | None = None) -> set:
     """Remove materials whose entry was deleted from the shared stores
     (maintenance.orphaned_materials); returns the materials whose
-    neighbour lists must be recomputed. Needs a client that can see the
-    installation's index (source 'oasis'); otherwise nothing is pruned."""
+    neighbour lists must be recomputed, and adds the removed ones to
+    ``removed`` (if given). Needs a client that can see the installation's
+    index (source 'oasis'); otherwise nothing is pruned."""
     from .maintenance import orphaned_materials, prune_materials
 
     exists = getattr(client, "existing_entries", None)
@@ -260,6 +262,8 @@ def prune(root, settings, ids, client, make_calc, log, warn, timer) -> set:
     with timer.stage("prune") as t:
         orphans = orphaned_materials(root, ids, exists)
         stale = prune_materials(root, settings, orphans, make_calc=make_calc)
+        if removed is not None:
+            removed.update(orphans)
         t.update(n_pruned=len(orphans), n_stale_neighbour_lists=len(stale))
     if orphans:
         timer.count_warning("materials pruned from the shared stores")

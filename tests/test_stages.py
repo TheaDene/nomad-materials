@@ -297,8 +297,8 @@ def test_three_steps_and_archive_files(tmp_path):
                         make_calc=FakeCalc)
     assert out["built"] == ["A", "B", "C"] and out["no_record"] == ["D"]
     a = archives["A"].data
-    assert [n.material_id for n in a.nearest_neighbors] == ["B"]
-    assert a.space_group_number == 227 and a.n_entries == 2
+    assert [n["material_id"] for n in a.neighbourhood.nearest_neighbors.rows()] == ["B"]
+    assert a.space_group_number == 227 and a.coverage.n_entries == 2
     assert root.entries.get("A")["entry_id"] == "ME-A"
     # rebuilding (e.g. after a new kNN) gives the same entry
     again = {"A": EntryArchive(metadata=EntryMetadata(entry_id="ME-A"))}
@@ -311,6 +311,11 @@ def test_three_steps_and_archive_files(tmp_path):
     assert d["m_def"].endswith("MaterialsEntry") and d["material_id"] == "A"
     back = EntryArchive.m_from_dict({"data": d})
     assert back.data.m_to_dict() == {k: v for k, v in d.items()}
+    # for the Action: each file alone in a folder named after the material
+    own = write_archives({m: archives[m] for m in out["built"]}, tmp_path / "own",
+                         own_folder=True)
+    assert [str(p.relative_to(tmp_path / "own")) for p in own] == [
+        f"{m}/{m}.archive.json" for m in "ABC"]
 
 
 # --------------------------------------------------------------------------- #

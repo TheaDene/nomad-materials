@@ -93,18 +93,18 @@ def test_full_run_then_reprocessing_keeps_its_lists_and_shows_the_stats(tmp_path
     # LATTICE: A1 5.40 ~ B1 5.42, A2 5.80 ~ B2 5.78 -> two mutual pairs
     again, log = _process(tmp_path, "one", ["A1", "A2"], cache)
     data = again["A1"].data
-    assert data.knn_in_degree == 1 and data.knn_has_mutual is True
-    assert data.knn_uniqueness in ("typical", "representative")
+    graph = data.neighbourhood_graph
+    assert graph.in_degree == 1 and graph.has_mutual is True
+    assert graph.uniqueness in ("typical", "representative")
     # the lists of the full run were kept: same build as the statistics
-    assert data.knn_built == data.knn_graph_built == run["graph_stats"]["built"]
+    assert data.neighbourhood.built == graph.list_built == run["graph_stats"]["built"]
     assert any("kept from the full run" in e for _, e, _ in log.events)
 
 
 def test_entries_without_a_full_run_have_no_stats(tmp_path):
     children, _ = _process(tmp_path, "one", ["A1", "A2"], tmp_path / "cache")
     data = children["A1"].data
-    assert data.knn_in_degree is None and data.knn_uniqueness is None
-    assert data.knn_graph_built is None
+    assert data.neighbourhood_graph is None
 
 
 def test_a_k_in_the_config_file_is_ignored(tmp_path):

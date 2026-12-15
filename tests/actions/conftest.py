@@ -16,37 +16,41 @@ from nomad_materials.data_processing.materials_db import mbtr as M  # noqa: E402
 
 
 class FakeUploads:
-    """Upload backend: processing finishes after ``polls`` status calls."""
+    """Upload backend: an upload holds files (path -> bytes); processing
+    finishes after ``polls`` status calls."""
 
     def __init__(self, polls=0, failing=()):
         self.uploads, self.created, self.processed, self.polls = {}, [], [], polls
+        self.sent = []               # (upload_id, added paths, deleted paths)
         self.failing = set(failing)  # mainfiles NOMAD fails to process
+        self.ends = 0                # NOMAD's end-of-processing clock
 
     def state(self, upload_id):
         u = self.uploads.get(upload_id)
         if u is None:
             return UploadState(exists=False)
         if u['processing'] and u['polls'] <= 0:
-            u.update(processing=False, status='SUCCESS')
+            self.ends += 1
+            u.update(processing=False, status='SUCCESS', complete_epoch=self.ends)
         u['polls'] -= 1
         return UploadState(
             n_failed=0 if u['processing'] else len(self.failed_entries(upload_id)),
             exists=True,
             processing=u['processing'],
             status=u['status'],
-            n_entries=u['n'],
-            n_processed=0 if u['processing'] else u['n'],
+            n_entries=len(u['files']),
+            n_processed=0 if u['processing'] else len(u['files']),
+            complete_epoch=u['complete_epoch'],
         )
 
     def failed_entries(self, upload_id):
-        files = self.uploads[upload_id].get('files', [])
         return [
             {
                 'entry_id': f'E-{f}',
                 'mainfile': f,
                 'errors': ['MaterialsEntry.normalize: no formula'],
             }
-            for f in files
+            for f in sorted(self.uploads[upload_id]['files'])
             if f in self.failing
         ]
 
@@ -54,23 +58,35 @@ class FakeUploads:
         self.created.append(upload_id)
         self.uploads[upload_id] = {
             'user': user_id,
+            'name': name,
             'processing': False,
             'status': 'READY',
-            'n': 0,
+            'files': {},
             'polls': 0,
+            'complete_epoch': 0.0,
         }
 
-    def add_and_process(self, upload_id, directory):
+    def raw_file(self, upload_id, path):
+        return self.uploads[upload_id]['files'].get(path)
+
+    def update_and_process(self, upload_id, directory, delete):
+        u = self.uploads[upload_id]
+        for path in delete:
+            for f in [f for f in u['files'] if f == path or f.startswith(path + '/')]:
+                del u['files'][f]
+        added = []
+        if directory is not None:
+            for p in sorted(Path(directory).glob('*/*.archive.json')):
+                rel = p.relative_to(directory).as_posix()
+                u['files'][rel] = p.read_bytes()
+                added.append(rel)
         self.processed.append(upload_id)
-        files = sorted(
-            str(p.relative_to(directory))
-            for p in Path(directory).glob('*/*.archive.json')
-        )
-        n = len(files)
-        self.uploads[upload_id]['files'] = files
-        self.uploads[upload_id].update(
-            processing=True, status='PENDING', n=n, polls=self.polls
-        )
+        self.sent.append((upload_id, added, list(delete)))
+        u.update(processing=True, status='PENDING', polls=self.polls)
+
+    def all_files(self):
+        """mainfile -> upload_id, over all uploads."""
+        return {f: uid for uid, u in self.uploads.items() for f in u['files']}
 
 
 @pytest.fixture
@@ -81,6 +97,7 @@ def env(tmp_path, monkeypatch):
         options = {
             'k': 1,
             'chunk_size': 1,
+            'upload_groups': 1,
             'cache_dir': str(root / 'stores'),
             **options,
         }

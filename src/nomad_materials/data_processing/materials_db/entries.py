@@ -27,7 +27,7 @@ from .layout import MaterialsRoot, MaterialsSettings
 
 GUI_BASE = 'https://nomad-lab.eu/prod/v1/gui/materials/'
 # path of the Materials app (apps/__init__.py); GUI v2 shows an entry of the
-# app at apps/<path>/<entry_id>. knn_nearest_url is relative to the app page
+# app at apps/<path>/<entry_id>. neighbourhood.nearest_url is relative to the app page
 # (apps/materials), so it works under any GUI base path.
 APP_PATH = 'materials'
 
@@ -43,10 +43,11 @@ FREE_PARAMETER_DECIMALS = 3
 
 
 def wyckoff_positions(wyckoff_sets) -> list[dict]:
-    """MaterialsWyckoffSet fields for each set of topology.symmetry.wyckoff_sets
-    (``_builder._via_matid`` fills them; the spglib fallback only letter,
-    element and indices). ``label`` is multiplicity + letter, e.g. 8a; the
-    free parameters are rounded to FREE_PARAMETER_DECIMALS."""
+    """The fields of one MaterialsWyckoffSite row for each set of
+    topology.symmetry.wyckoff_sets (``_builder._via_matid`` fills them; the
+    spglib fallback only letter, element and indices). ``label`` is
+    multiplicity + letter, e.g. 8a; the free parameters are rounded to
+    FREE_PARAMETER_DECIMALS."""
     out = []
     for ws in wyckoff_sets:
         site = {k: ws[k] for k in WYCKOFF_FIELDS if ws.get(k) is not None}
@@ -59,10 +60,33 @@ def wyckoff_positions(wyckoff_sets) -> list[dict]:
     return out
 
 
+NAN = float('nan')
+# what a row without the value gets in the aligned lists
+ROW_FILL = {'wyckoff_letter': '', 'element': '', 'x': NAN, 'y': NAN, 'z': NAN,
+            'indices': [], 'rank': 0, 'descriptor': '',
+            'entry_id': '', 'material_id': '', 'similarity': NAN,
+            'same_element_set': False}
+
+
+def wyckoff_positions_section(sites: list[dict]) -> list:
+    """One MaterialsWyckoffSite per wyckoff_positions(...) row."""
+    from nomad_materials.schema_packages.materials_schema import MaterialsWyckoffSite
+
+    return [MaterialsWyckoffSite(**site) for site in sites]
+
+
+# record (augment) key -> RepresentativeSelection quantity
+SELECTION_FIELDS = (
+    ('representative_mode', 'mode', str), ('dbscan_scope', 'dbscan_scope', str),
+    ('dbscan_eps', 'dbscan_eps', float),
+    ('n_entries_clustered', 'n_entries_clustered', int),
+    ('rep_mean_similarity', 'mean_similarity', float),
+    ('augmented_at', 'selected_at', str),
+    ('source_n_entries_at_augment', 'n_entries_at_selection', int))
+
 RESOLVED_SYMMETRY_FIELDS = (
     'space_group_number', 'space_group_symbol', 'crystal_system', 'bravais_lattice',
-    'point_group', 'hall_number', 'hall_symbol', 'prototype_name',
-    'prototype_label_aflow', 'strukturbericht_designation')
+    'point_group', 'prototype_name', 'prototype_label_aflow')
 
 
 def resolved_structure(record: dict):
@@ -73,7 +97,8 @@ def resolved_structure(record: dict):
 
     from nomad_materials.schema_packages.materials_schema import (
         ResolvedStructure,
-        ResolvedWyckoffSet,
+        ResolvedWyckoffSets,
+        table_columns,
     )
 
     from .structure_check import check_structure
@@ -96,14 +121,13 @@ def resolved_structure(record: dict):
     for key in RESOLVED_SYMMETRY_FIELDS:
         if sym.get(key) is not None:
             setattr(rs, key, sym[key])
-    for ws in s.get('wyckoff_sets') or []:
-        w = ResolvedWyckoffSet(wyckoff_letter=ws.get('wyckoff_letter'),
-                               element=ws.get('element'),
-                               indices=list(ws.get('indices') or []))
-        for k in ('x', 'y', 'z'):
-            if ws.get(k) is not None:
-                setattr(w, k, float(ws[k]))
-        rs.wyckoff_sets.append(w)
+    sets = [{'wyckoff_letter': ws.get('wyckoff_letter'), 'element': ws.get('element'),
+             'indices': [int(i) for i in ws.get('indices') or []],
+             **{k: float(ws[k]) for k in ('x', 'y', 'z') if ws.get(k) is not None}}
+            for ws in s.get('wyckoff_sets') or []]
+    if sets:
+        rs.wyckoff_sets = ResolvedWyckoffSets(**table_columns(
+            sets, ('wyckoff_letter', 'element', 'indices', 'x', 'y', 'z'), ROW_FILL))
     formula = record.get('formula')
     rs.check_problems = check_structure(
         s['symbols'], s['cell'], sym.get('space_group_number'),
@@ -185,7 +209,10 @@ class EntryBuilder:
         # Imported lazily so the schema package is only required at parse time
         # (avoids import-order issues when the plugins are loaded).
         from nomad_materials.schema_packages.materials_schema import (
+            Coverage,
             MaterialsEntry,
+            ParentSymmetry,
+            RepresentativeSelection,
         )
 
         mid = record['material_id']
@@ -207,29 +234,21 @@ class EntryBuilder:
 
         # coverage: n_entries is the material's population in NOMAD, not the
         # number of entries sampled
-        materials.n_entries = int(augment['n_entries'])
-        materials.representative_entry_id = rep_id
+        materials.coverage = Coverage(
+            n_entries=int(augment['n_entries']), representative_entry_id=rep_id)
         if augment.get('source_entry_ids'):
-            materials.source_entry_ids = [str(e) for e in augment['source_entry_ids']]
+            materials.coverage.source_entry_ids = [
+                str(e) for e in augment['source_entry_ids']]
 
-        # representative-selection statistics -> schema quantities
-        if augment.get('representative_mode'):
-            materials.representative_mode = augment['representative_mode']
-        if augment.get('dbscan_scope'):
-            materials.dbscan_scope = augment['dbscan_scope']
-        if augment.get('augmented_at'):
-            materials.augmented_at = augment['augmented_at']
-        if augment.get('n_entries_clustered') is not None:
-            materials.n_entries_clustered = int(augment['n_entries_clustered'])
-        if augment.get('rep_mean_similarity') is not None:
-            materials.rep_mean_similarity = float(augment['rep_mean_similarity'])
-        if augment.get('dbscan_eps') is not None:
-            # sentinel values are intentional: 0.0 = all entries identical,
-            # -1.0 = too few entries for clustering
-            materials.dbscan_eps = float(augment['dbscan_eps'])
-        if augment.get('source_n_entries_at_augment') is not None:
-            materials.source_n_entries_at_augment = int(
-                augment['source_n_entries_at_augment'])
+        # representative-selection statistics (record key -> quantity); the
+        # dbscan_eps sentinels are intentional: 0.0 = all entries identical,
+        # -1.0 = too few entries for clustering
+        selection = {}
+        for key, name, cast in SELECTION_FIELDS:
+            if augment.get(key) not in (None, ''):
+                selection[name] = cast(augment[key])
+        if selection:
+            materials.representative_selection = RepresentativeSelection(**selection)
 
         # kNN -> summary scalars + the neighbour table
         self._add_knn(materials, augment, knn_meta or {})
@@ -248,10 +267,13 @@ class EntryBuilder:
             materials.space_group_number = sym_block['space_group_number']
             materials.crystal_system = sym_block['crystal_system']
             materials.bravais_lattice = sym_block['bravais_lattice']
-            materials.parent_space_group = sym_block.get('parent_space_group_symbol')
-            materials.parent_space_group_number = sym_block.get(
-                'parent_space_group_number')
-            materials.parent_crystal_system = sym_block.get('parent_crystal_system')
+            parent = {name: sym_block[key] for key, name in (
+                ('parent_space_group_symbol', 'space_group'),
+                ('parent_space_group_number', 'space_group_number'),
+                ('parent_crystal_system', 'crystal_system'))
+                if sym_block.get(key) is not None}
+            if parent:
+                materials.parent_symmetry = ParentSymmetry(**parent)
             # matched on the parent (0.4 A) symmetry, see _builder._via_matid
             materials.prototype_label = (structure_name
                                          or sym_block.get('prototype_aflow_id'))
@@ -259,17 +281,13 @@ class EntryBuilder:
                 materials.pearson_symbol = topology0['pearson_symbol']
 
         # --- Wyckoff sets of the conventional cell -------------------------- #
-        from nomad_materials.schema_packages.materials_schema import (
-            MaterialsWyckoffSet,
-        )
-
         sets = ((topology0 or {}).get('symmetry') or {}).get('wyckoff_sets') or []
-        for site in wyckoff_positions(sets):
-            materials.wyckoff_positions.append(MaterialsWyckoffSet(**site))
+        materials.wyckoff_positions = wyckoff_positions_section(
+            wyckoff_positions(sets))
 
         materials.nomad_gui_url = GUI_BASE + mid
         materials.description = self._describe(
-            mid, materials.n_entries, rep_id, sym_block)
+            mid, materials.coverage.n_entries, rep_id, sym_block)
 
         # Everything goes into this data section only; the schema's normalize
         # checks resolved_structure again and writes nothing into
@@ -280,36 +298,39 @@ class EntryBuilder:
     # helpers
     # --------------------------------------------------------------------- #
     def _add_knn(self, materials, augment, knn_meta):
-        """Populate the kNN scalars and the nearest_neighbors sub-section
+        """Populate data.neighbourhood: the summary and the nearest_neighbors table
         from the row's ``knn`` blob (the neighbour lists, rows.knn_blob) and
         the run's provenance ``knn_meta`` (entries._knn_meta)."""
         from nomad_materials.schema_packages.materials_schema import (
-            NearestNeighbor,
+            NearestNeighbors,
+            Neighbourhood,
+            table_columns,
         )
 
         knn = augment.get('knn') or {}
         primary = self._primary_descriptor(knn, knn_meta)
         if primary is None:
             return
-        materials.knn_descriptor = primary
+        nb = materials.neighbourhood = Neighbourhood(descriptor=primary)
 
         # --- file-level provenance ------------------------------------------ #
         if knn_meta.get('metric'):
-            materials.knn_metric = str(knn_meta['metric'])
+            nb.metric = str(knn_meta['metric'])
         if knn_meta.get('built'):
-            materials.knn_built = str(knn_meta['built'])
+            nb.built = str(knn_meta['built'])
         if knn_meta.get('k') is not None:
-            materials.knn_k = int(knn_meta['k'])
+            nb.k = int(knn_meta['k'])
         if self.store_knn_config:
             config = {k: v for k, v in knn_meta.items()
                       if k in ('mbtr_config', 'species', 'metric')}
             if config:
-                materials.knn_config = config
+                nb.config = config
 
         # --- the neighbour table -------------------------------------------- #
         # Primary descriptor first so the top of the table is the one the
         # scalars describe; any further descriptors follow in a stable order.
         ordered = [primary] + sorted(d for d in knn if d != primary)
+        table: list[dict] = []
         for descriptor in ordered:
             blob = knn.get(descriptor) or {}
             entry_ids = list(blob.get('entry_ids') or [])
@@ -323,37 +344,39 @@ class EntryBuilder:
             if self.max_neighbors > 0:
                 n = min(n, self.max_neighbors)
             for rank in range(n):
-                neighbor = NearestNeighbor()
-                neighbor.rank = rank + 1
-                neighbor.descriptor = descriptor
-                neighbor.entry_id = str(entry_ids[rank])
+                row = {'rank': rank + 1, 'descriptor': descriptor,
+                       'entry_id': str(entry_ids[rank])}
                 if rank < len(material_ids) and material_ids[rank]:
-                    neighbor.material_id = str(material_ids[rank])
+                    row['material_id'] = str(material_ids[rank])
                 if rank < len(similarity):
-                    neighbor.similarity = float(similarity[rank])
+                    row['similarity'] = float(similarity[rank])
                 if rank < len(same_set):
-                    neighbor.same_element_set = bool(same_set[rank])
-                materials.nearest_neighbors.append(neighbor)
+                    row['same_element_set'] = bool(same_set[rank])
+                table.append(row)
 
             if descriptor == primary:
-                materials.knn_neighbor_ids = [str(m) for m in material_ids if m]
+                nb.neighbor_ids = [str(m) for m in material_ids if m]
                 if material_ids and material_ids[0]:
-                    materials.knn_nearest_material_id = str(material_ids[0])
+                    nb.nearest_material_id = str(material_ids[0])
                 if same_set:
-                    materials.knn_same_elements = (
+                    nb.same_elements = (
                         f'{sum(bool(s) for s in same_set)}/{len(same_set)}')
 
             # summary scalars of the primary descriptor's list
             if descriptor == primary:
-                materials.knn_n_neighbors = len(entry_ids)
+                nb.n_neighbors = len(entry_ids)
                 if similarity:
-                    materials.knn_nearest_similarity = float(similarity[0])
-                    materials.knn_mean_similarity = float(
+                    nb.nearest_similarity = float(similarity[0])
+                    nb.mean_similarity = float(
                         sum(similarity) / len(similarity))
-                    materials.knn_nearest_entry_id = str(entry_ids[0])
+                    nb.nearest_entry_id = str(entry_ids[0])
                 if same_set:
-                    materials.knn_chem_fraction = float(
+                    nb.chem_fraction = float(
                         sum(bool(s) for s in same_set) / len(same_set))
+        if table:
+            nb.nearest_neighbors = NearestNeighbors(**table_columns(
+                table, ('rank', 'descriptor', 'entry_id', 'material_id',
+                        'similarity', 'same_element_set'), ROW_FILL))
 
     def _primary_descriptor(self, knn, knn_meta):
         """Which descriptor the summary scalars describe.
@@ -451,18 +474,23 @@ def node_lookup(root: MaterialsRoot, descriptor_hash: str) -> Callable:
 
 
 def add_graph_stats(data, stats: dict | None):
-    """In-degree, mutual neighbour and uniqueness of the last full run
-    (graph_stats.py), with the build they came from (knn_graph_built: stale
-    when it differs from knn_built). Left unset without a full run."""
+    """data.neighbourhood_graph: in-degree, mutual neighbour and uniqueness of
+    the last full run (graph_stats.py), with the list they came from
+    (list_built: stale when it differs from neighbourhood.built). Left unset
+    without a full run."""
+    from nomad_materials.schema_packages.materials_schema import NeighbourhoodGraph
+
     if not stats:
         return
-    data.knn_in_degree = int(stats["in_degree"])
-    data.knn_has_mutual = bool(stats["has_mutual"])
-    data.knn_uniqueness = stats["uniqueness"]
+    graph = NeighbourhoodGraph(
+        in_degree=int(stats["in_degree"]), has_mutual=bool(stats["has_mutual"]),
+        uniqueness=stats["uniqueness"],
+        # the list the statistics were computed from (its "changed" stamp):
+        # equal to neighbourhood.built while that list is unchanged
+        list_built=stats.get("list_changed") or stats.get("built"))
     if stats.get("mean_similarity_percentile") is not None:
-        data.knn_mean_similarity_percentile = float(
-            stats["mean_similarity_percentile"])
-    data.knn_graph_built = stats.get("built")
+        graph.mean_similarity_percentile = float(stats["mean_similarity_percentile"])
+    data.neighbourhood_graph = graph
 
 
 def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,
@@ -509,25 +537,30 @@ def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,
                             n_entries_sampled=record.get("n_entries_sampled")):
                 row = record_row(record, nbs.get(mid), info)
                 meta = dict(knn_meta)
-                if nbs.get(mid, {}).get("built"):
-                    meta["built"] = nbs[mid]["built"]
+                # when this list last changed (neighbours.py): an unchanged
+                # list leaves the entry unchanged
+                stamp = nbs.get(mid, {}).get("changed") or nbs.get(mid, {}).get("built")
+                if stamp:
+                    meta["built"] = stamp
                 builder.build_entry(archive, record, _struct(record, row), meta)
                 add_graph_stats(archive.data, stats.get(mid))
             built[mid] = archive
-        nearest = {m: a.data.knn_nearest_material_id for m, a in built.items()
-                   if a.data.knn_nearest_material_id}
+        hoods = {m: a.data.neighbourhood for m, a in built.items()
+                 if a.data.neighbourhood is not None}
+        nearest = {m: h.nearest_material_id for m, h in hoods.items()
+                   if h.nearest_material_id}
         # the neighbour's current record (rebuilt above when it is in this
         # run), so the label matches the neighbour's own row
         nearest_records = root.records.get_many(set(nearest.values()))
         nearest_locs = root.entries.get_many(set(nearest.values()))
         for mid, other in nearest.items():
-            data = built[mid].data
-            data.knn_nearest_label = closest_material_label(
-                nearest_records.get(other), data.knn_nearest_similarity)
+            hood = hoods[mid]
+            hood.nearest_label = closest_material_label(
+                nearest_records.get(other), hood.nearest_similarity)
             entry_id = entry_ids.get(other) or (nearest_locs.get(other) or {}).get(
                 "entry_id")
             if entry_id:
-                data.knn_nearest_url = f"{APP_PATH}/{entry_id}"
+                hood.nearest_url = f"{APP_PATH}/{entry_id}"
     with timer.stage("entry_locations") as t:
         locs = [{"material_id": m, "entry_id": entry_ids[m]} for m in sorted(built)
                 if entry_ids.get(m)]
@@ -562,16 +595,22 @@ def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,
             "descriptor_hash": calc.hash}
 
 
-def write_archives(archives: dict, out_dir: os.PathLike) -> list[Path]:
+def write_archives(archives: dict, out_dir: os.PathLike, *,
+                   own_folder: bool = False) -> list[Path]:
     """``<material_id>.archive.json`` per built archive, for an upload: NOMAD
-    processes each one as an entry with this data section."""
+    processes each one as an entry with this data section. ``own_folder``:
+    each in ``<material_id>/``, so that NOMAD counts no other file as part of
+    the entry (all files next to a mainfile are its aux files: listed in its
+    metadata and part of the hash its RFC 3161 timestamp is taken of)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     paths = []
     for mid, archive in sorted(archives.items()):
         if archive.data is None:
             continue
-        path = out / f"{mid}.archive.json"
+        folder = out / mid if own_folder else out
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{mid}.archive.json"
         tmp = path.with_name(f".{path.name}.tmp")
         tmp.write_text(json.dumps(
             {"data": archive.data.m_to_dict(with_root_def=True)}, indent=1))

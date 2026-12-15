@@ -94,8 +94,8 @@ def edges_of(fig):
 
 
 def neighbours(child, k=K):
-    rows = sorted(child.data.nearest_neighbors, key=lambda n: n.rank)
-    return [n for n in rows if n.descriptor == child.data.knn_descriptor][:k]
+    rows = sorted(child.data.neighbourhood.nearest_neighbors.rows(), key=lambda n: n["rank"])
+    return [n for n in rows if n["descriptor"] == child.data.neighbourhood.descriptor][:k]
 
 
 def test_one_figure_per_entry_one_hop(children):
@@ -116,18 +116,20 @@ def test_one_figure_per_entry_one_hop(children):
         assert tr["This material"]["marker"]["color"] == COLOURS["centre"]
         # all materials are Si: every neighbour in the set has the same
         # element set; outside the set the stored same_element_set flag decides
-        n_same = sum(1 for n in nb if (n.material_id in inset) or n.same_element_set)
+        n_same = sum(1 for n in nb
+                     if (n["material_id"] in inset) or n["same_element_set"])
         assert len(tr.get("Same element set", {"x": []})["x"]) == n_same
         assert len(tr.get("Different element set", {"x": []})["x"]) == len(nb) - n_same
         # links only to entries of this set; hover carries the material_id
         labels = " ".join(t for name, v in tr.items() if name != "This material"
                           for t in v["text"])
-        assert labels.count("<a href=") == sum(1 for n in nb if n.material_id in inset)
+        assert labels.count("<a href=") == sum(1 for n in nb
+                                               if n["material_id"] in inset)
         # the centre has no label (the title names it; it is this entry)
         assert tr["This material"]["text"] == [""]
         hover = " ".join(t for v in tr.values() for t in v["hovertext"])
         for n in nb:
-            assert n.material_id in hover and f"{n.similarity:.4f}" in hover
+            assert n["material_id"] in hover and f"{n['similarity']:.4f}" in hover
 
 
 def test_radial_distance_is_one_minus_similarity(children):
@@ -135,12 +137,12 @@ def test_radial_distance_is_one_minus_similarity(children):
     nb = neighbours(children[mid])
     nodes = {m: _node(c) for m, c in children.items()}
     fig = ego_graph_figure(mid, nodes, k=K)
-    rmax = max(1 - n.similarity for n in nb)
+    rmax = max(1 - n["similarity"] for n in nb)
     ends = {}
     for e in edges_of(fig):
         ends[(e["x"][1], e["y"][1])] = e
     radii = sorted(round(math.hypot(x, y), 3) for x, y in ends)
-    expect = sorted(round(max(1 - n.similarity, MIN_RADIUS_FRACTION * rmax), 3)
+    expect = sorted(round(max(1 - n["similarity"], MIN_RADIUS_FRACTION * rmax), 3)
                     for n in nb)
     assert radii == pytest.approx(expect, abs=2e-3)
     # edges are thin and uniform (the distance carries the similarity)

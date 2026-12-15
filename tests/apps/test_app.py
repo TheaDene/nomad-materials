@@ -46,8 +46,13 @@ def test_the_materials_app_reads_only_searchable_quantities():
         path, _, schema = q.partition('#')
         if schema:
             assert schema == entry_schema, q
-            name = path.split('.', 1)[1]
-            assert MaterialsEntry.m_def.all_quantities[name].shape == [], q
+            *sections, name = path.split('.')[1:]
+            section = MaterialsEntry.m_def
+            for sub in sections:              # grouped sub-sections
+                sub_section = section.all_sub_sections[sub]
+                assert not sub_section.repeats, q
+                section = sub_section.sub_section
+            assert section.all_quantities[name].shape == [], q
     widgets = app['dashboard']['widgets']
     table = next(w for w in widgets if w['type'] == 'periodic_table')
     assert table['search_quantity'] == 'results.material.elements'

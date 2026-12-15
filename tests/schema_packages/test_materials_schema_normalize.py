@@ -13,12 +13,14 @@ from nomad.datamodel.datamodel import EntryArchive
 from nomad.units import ureg
 
 from nomad_materials.data_processing.materials_db.entries import (
+    ROW_FILL,
     topology_node_values,
 )
 from nomad_materials.schema_packages.materials_schema import (
     MaterialsEntry,
     ResolvedStructure,
-    ResolvedWyckoffSet,
+    ResolvedWyckoffSets,
+    table_columns,
 )
 
 A = 5.43
@@ -46,8 +48,9 @@ def resolved(**change):
         values.setdefault(key, value)
     values = {k: v for k, v in values.items() if v is not None}
     rs = ResolvedStructure(**values)
-    for ws in sets:
-        rs.wyckoff_sets.append(ResolvedWyckoffSet(**ws))
+    if sets:
+        rs.wyckoff_sets = ResolvedWyckoffSets(**table_columns(
+            sets, ('wyckoff_letter', 'element', 'indices', 'x', 'y', 'z'), ROW_FILL))
     return rs
 
 
@@ -81,7 +84,8 @@ def no_symmetry_analysis(monkeypatch):
 
 ONLY_ELEMENTS = {'material': {'elements': ['Si']}}
 NODE_KEYS = {'system_id', 'label', 'structural_type', 'atoms', 'symmetry', 'cell',
-             'chemical_formula_hill', 'chemical_formula_iupac', 'n_atoms'}
+             'chemical_formula_hill', 'chemical_formula_iupac', 'n_atoms',
+             'elements'}
 
 
 def assert_elements_and_one_node(archive, elements=('Si',)):
@@ -93,6 +97,7 @@ def assert_elements_and_one_node(archive, elements=('Si',)):
     assert material['elements'] == list(elements)     # formulas at material level
     (node,) = material['topology']
     assert set(node) == NODE_KEYS
+    assert node['elements'] == list(elements)         # the card's Composition tab
     assert (node['system_id'], node['label'], node['structural_type']) == (
         'results/material/topology/0', 'conventional cell', 'bulk')
     assert set(node['atoms']) == {'positions', 'lattice_vectors', 'periodic',
@@ -128,7 +133,7 @@ def test_valid_structure_passes_and_only_the_elements_go_into_results():
     assert node['atoms']['labels'] == ['Si'] * 8
     # the resolved values stay as they were stored
     assert (rs.space_group_number, rs.prototype_name) == (227, 'diamond')
-    assert rs.wyckoff_sets[0].x == 0.125
+    assert rs.wyckoff_sets.x[0] == 0.125
 
 
 def test_cell_is_stored_in_metres():
@@ -251,16 +256,13 @@ def test_node_positions_and_cell_in_metres():
 
 
 def test_node_symmetry_equals_the_resolved_structure():
-    archive, _ = normalize(resolved(point_group='m-3m', hall_number=525,
-                                    hall_symbol='F 4d 2 3 -1d',
-                                    prototype_label_aflow='A_cF8_227_a',
-                                    strukturbericht_designation='A4'))
+    archive, _ = normalize(resolved(point_group='m-3m',
+                                    prototype_label_aflow='A_cF8_227_a'))
     node = assert_elements_and_one_node(archive)
     rs = archive.data.resolved_structure
     fields = ('space_group_number', 'space_group_symbol', 'crystal_system',
-              'bravais_lattice', 'point_group', 'hall_number', 'hall_symbol',
-              'prototype_name', 'prototype_label_aflow',
-              'strukturbericht_designation')
+              'bravais_lattice', 'point_group', 'prototype_name',
+              'prototype_label_aflow')
     assert node['symmetry'] == {f: getattr(rs, f) for f in fields}
 
 
