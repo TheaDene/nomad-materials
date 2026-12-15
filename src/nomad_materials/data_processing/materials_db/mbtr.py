@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
 
 import numpy as np
 import scipy.sparse as sp
@@ -78,6 +78,7 @@ DESCRIPTOR_VERSION = 4
 # reason prefix for a descriptor computation that raised (as opposed to a
 # structure the filter rejects): retried next time, never cached
 FAILED_PREFIX = "mbtr-failed"
+MIN_CELL_LENGTH = 1e-12          # below: a degenerate cell (Angstrom)
 
 # no atom triplet has a k3 weight above the threshold, i.e. every triangle
 # perimeter (periodic images included) exceeds -ln(threshold)/scale (18.42 A
@@ -121,10 +122,10 @@ def config_hash(species: Sequence[str], mbtr_config: dict = MBTR_CONFIG,
 # --------------------------------------------------------------------------- #
 def _vacuum_ratio(a: float, b: float, c: float) -> float:
     mn, mx = min(a, b, c), max(a, b, c)
-    return float("inf") if mn <= 1e-12 else mx / mn
+    return float("inf") if mn <= MIN_CELL_LENGTH else mx / mn
 
 
-def filter_atoms_for_mbtr(atoms, *, species_set, k2_max_dist, max_atoms=None,
+def filter_atoms_for_mbtr(atoms, *, species_set, k2_max_dist, max_atoms=None,  # noqa: PLR0911, PLR0912 - one step-by-step procedure
                           vpa_min=None, vpa_max=None, max_vacuum_ratio=None,
                           min_pair_dist=1e-6):
     """(ok, reason). Rejects structures MBTR cannot describe sensibly."""
@@ -142,7 +143,7 @@ def filter_atoms_for_mbtr(atoms, *, species_set, k2_max_dist, max_atoms=None,
         return False, "non-finite-positions"
     if not all(bool(x) for x in atoms.pbc):
         return False, "non-3D-periodic"
-    if getattr(atoms.cell, "rank", 0) < 3:
+    if getattr(atoms.cell, "rank", 0) < 3:  # noqa: PLR2004 - three dimensions
         return False, "no-3D-cell"
     try:
         vol = atoms.get_volume()
@@ -161,7 +162,7 @@ def filter_atoms_for_mbtr(atoms, *, species_set, k2_max_dist, max_atoms=None,
             return False, f"vacuum-ratio>{max_vacuum_ratio}"
     if len(atoms) > 1 and np.any(pdist(pos) < min_pair_dist):
         return False, "overlapping-atoms"
-    if len(atoms) >= 2:
+    if len(atoms) > 1:
         try:
             dmat = atoms.get_all_distances(mic=True)
         except Exception:
@@ -180,8 +181,8 @@ def filter_atoms_for_mbtr(atoms, *, species_set, k2_max_dist, max_atoms=None,
 @dataclass
 class MBTRResult:
     """One structure. ``row`` is a 1 x n_features CSR, or None if rejected."""
-    row: Optional[sp.csr_matrix]
-    reason: Optional[str] = None
+    row: sp.csr_matrix | None
+    reason: str | None = None
     natoms: int = 0
     elements: list[str] = field(default_factory=list)
 
@@ -282,7 +283,7 @@ class MBTRCalculator:
             self._subsets[elements] = got
         return got
 
-    def compute(self, atoms) -> MBTRResult:
+    def compute(self, atoms) -> MBTRResult:  # noqa: PLR0911 - one step-by-step procedure
         """Descriptor of one ``ase.Atoms``. Never raises for bad structures:
         rejections come back with ``row=None`` and a reason."""
         from ase import Atoms

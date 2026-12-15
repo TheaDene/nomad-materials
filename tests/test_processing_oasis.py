@@ -28,7 +28,7 @@ def _reachable(host, port):
 
 
 @pytest.fixture(scope="module")
-def processed(tmp_path_factory):
+def processed(tmp_path_factory):  # noqa: PLR0915 - one step-by-step procedure
     from nomad.config import config
 
     if not (_reachable(config.mongo.host, config.mongo.port)
@@ -122,7 +122,7 @@ def test_saved_archive_has_the_figure(processed, mid):
 def test_saved_archive_keeps_the_structure_in_the_data_section(processed, mid):
     """After NOMAD's full processing the resolved cell is in the data section
     (SI, metres) and results.material holds exactly the elements and one
-    topology node (ACTION_PLAN.md, Invariants): NOMAD adds nothing."""
+    topology node (invariants: materials_schema.py): NOMAD adds nothing."""
     archive = processed["archives"][mid]
     rs = archive["data"]["resolved_structure"]
     assert len(rs["labels"]) == 8

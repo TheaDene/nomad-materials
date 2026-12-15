@@ -1,4 +1,4 @@
-"""The materials action entry point and models (ACTION_PLAN.md steps 2-3):
+"""The materials action entry point and models:
 it loads, its workflow imports in Temporal's sandbox, NOMAD builds the
 expected start form, the input becomes a valid materials config, and its
 options are the pipeline's options."""
@@ -14,7 +14,7 @@ from pydantic import ValidationError  # noqa: E402
 
 ENTRY_POINT = "nomad_materials.actions.materials:materials_action"
 
-# ACTION_PLAN.md step 5; snake_case verb_noun, input model <CamelCase>Input
+# snake_case verb_noun, input model <CamelCase>Input
 PLANNED_ACTIVITIES = [
     "prepare_run", "fetch_chunk", "compute_chunk", "compute_neighbors",
     "compute_graph_stats", "create_upload", "build_entries_chunk", "start_processing",

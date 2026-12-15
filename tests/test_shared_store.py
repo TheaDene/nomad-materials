@@ -11,7 +11,6 @@ kNN of file 2 sees the materials of file 1.
 """
 import json
 
-import numpy as np
 import pytest
 
 pytest.importorskip("matid")
@@ -81,8 +80,8 @@ def process(tmp_path, name, mids, cache_dir, extra=None):
 
 
 def nearest(child):
-    return [n["material_id"] for n in sorted(child.data.neighbourhood.nearest_neighbors.rows(),
-                                             key=lambda n: n["rank"])]
+    rows = child.data.neighbourhood.nearest_neighbors.rows()
+    return [n["material_id"] for n in sorted(rows, key=lambda n: n["rank"])]
 
 
 def figure(child):

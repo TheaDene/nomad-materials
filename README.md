@@ -1,15 +1,55 @@
-# nomad-encyclopedia
+# nomad-materials
 
-Nomad encyclopedia plugin
+A NOMAD plugin with one entry per material: for every `material_id` of the
+NOMAD encyclopedia it selects a representative structure among the material's
+entries, describes it (symmetry, Wyckoff positions, conventional cell) and
+finds the most similar materials (k nearest neighbours of MBTR descriptors).
 
-This `nomad` plugin was generated with `Cookiecutter` along with `@nomad`'s [`cookiecutter-nomad-plugin`](https://github.com/FAIRmat-NFDI/cookiecutter-nomad-plugin) template.
+## What the plugin provides
+
+| Entry point | What it is |
+|---|---|
+| `materials_action` | NOMAD Action (Temporal, CPU worker) that runs the pipeline for a list of `material_id`s and writes one `MaterialsEntry` per material into a fixed set of uploads. Runs can be resumed. |
+| `nomad_materials_schema` | `MaterialsEntry`: the data model of one material (coverage, symmetry, Wyckoff positions, resolved structure, neighbourhood, neighbour-graph statistics, figures). |
+| `nomad_materials_app` | The **Materials** search app (`/apps/materials`). |
+| `nomad_materials_parser` | The same pipeline run from a `*.materials.json` mainfile; for small test sets. |
+
+The pipeline itself (`src/nomad_materials/data_processing/materials_db/`)
+has three steps that only talk through files in a shared store directory:
+records and descriptors per material, neighbour lists over all materials,
+and the entries.
+
+## Configuring the action
+
+In `nomad.yaml`:
+
+```yaml
+plugins:
+  entry_points:
+    options:
+      nomad_materials.actions.materials:materials_action:
+        source: oasis            # this installation; or api (the NOMAD API in `api`),
+                                 # local (files downloaded into `data_dir`)
+        cache_dir: /shared/fs/materials-stores   # records, MBTRs, neighbours
+        upload_groups: 400       # fixed uploads the entries are spread over
+        upload_collection: materials
+        compute_processes: 4
+```
+
+`cache_dir` must be reachable by every CPU worker. `upload_groups` and
+`upload_collection` determine the upload ids: changing either moves every
+material to new uploads. All options and their defaults are in
+`src/nomad_materials/actions/materials/__init__.py` and
+`src/nomad_materials/pipeline_options.py`.
+
+This plugin was generated with `Cookiecutter` along with `@nomad`'s [`cookiecutter-nomad-plugin`](https://github.com/FAIRmat-NFDI/cookiecutter-nomad-plugin) template.
 
 ## Development
 
 If you want to develop locally this plugin, clone the project and in the plugin folder, create a virtual environment (you can use Python 3.10, 3.11 or 3.12):
 ```sh
-git clone https://github.com/TheaDene/nomad-encyclopedia.git
-cd nomad-encyclopedia
+git clone https://github.com/TheaDene/nomad-materials.git
+cd nomad-materials
 python3.11 -m venv .pyenv
 . .pyenv/bin/activate
 ```
@@ -24,9 +64,10 @@ We recommend installing `uv` for fast pip installation of the packages:
 pip install uv
 ```
 
-Install the `nomad-lab` package:
+Install the plugin with its development and pipeline dependencies (NOMAD,
+Temporal, MatID, dscribe, spglib):
 ```sh
-uv pip install -e '.[dev]'
+uv pip install -e '.[dev,cpu-action]'
 ```
 
 ### Run the tests

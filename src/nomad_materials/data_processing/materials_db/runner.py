@@ -28,6 +28,8 @@ from pathlib import Path
 from .layout import KNN_K
 
 CENTRAL_API = "https://nomad-lab.eu/prod/v1/api/v1"
+# material ids quoted in a warning
+MAX_SHOWN_IDS = 10
 DEFAULT_ENTRY_URL = "/apps/materials/{entry_id}"
 
 # Settings in a *.materials.json (layout.MaterialsSettings fields); the
@@ -268,8 +270,9 @@ def prune(root, settings, ids, client, make_calc, log, warn, timer, *,
     if orphans:
         timer.count_warning("materials pruned from the shared stores")
         warn(f"removed {len(orphans)} material(s) whose entry no longer exists "
-             f"from the shared stores: {', '.join(sorted(orphans)[:10])}"
-             + (" ..." if len(orphans) > 10 else "")
+             f"from the shared stores: "
+             f"{', '.join(sorted(orphans)[:MAX_SHOWN_IDS])}"
+             + (" ..." if len(orphans) > MAX_SHOWN_IDS else "")
              + f"; recomputing {len(stale)} neighbour list(s) that named them")
     return stale
 
@@ -381,8 +384,9 @@ def run_materials(options: RunOptions, cfg: dict, *, key: str,
         if not_downloaded:
             timer.count_warning("material_ids not in the local data")
             warn(f"{len(not_downloaded)} material_ids are not in the local data "
-                 f"folder (download them first): {', '.join(not_downloaded[:10])}"
-                 + (" ..." if len(not_downloaded) > 10 else ""))
+                 f"folder (download them first): "
+                 f"{', '.join(not_downloaded[:MAX_SHOWN_IDS])}"
+                 + (" ..." if len(not_downloaded) > MAX_SHOWN_IDS else ""))
         query = lists_to_compute(root, settings, report, stale, log, timer)
         if query:
             nb_report = compute_neighbours(

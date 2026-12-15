@@ -67,7 +67,7 @@ child entries and hands them to runner.run_materials.
 
 Note: this does network calls and real computation inside a parser, which is
 fine for test sets of a few hundred materials. Long or large runs belong in
-the Action (nomad_materials/actions, ACTION_PLAN.md).
+the Action (nomad_materials/actions).
 """
 from __future__ import annotations
 
@@ -175,15 +175,3 @@ class MaterialsParser(MatchingParser):
 
     # kept for the tests (tests/test_pipeline_timing.py)
     _request_totals = staticmethod(runner.request_totals)
-
-    # --------------------------------------------------------------------- #
-    def _build_entry(self, archive, mid, member_ids, structs, logger,
-                     knn_meta=None):
-        """Fill ``archive`` from an augmented-.db struct (entries.EntryBuilder;
-        used by the dummy-db tests)."""
-        from nomad_materials.data_processing.materials_db.entries import (
-            EntryBuilder,
-        )
-        EntryBuilder(self.symmetry_engine, self.knn_descriptor, self.max_neighbors,
-                     self.store_knn_config).build_entry(
-            archive, mid, member_ids, structs, logger, knn_meta)

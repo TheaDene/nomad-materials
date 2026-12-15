@@ -1,4 +1,4 @@
-"""Structure per entry (ACTION_PLAN.md step 4), from results.material.topology:
+"""Structure per entry, from results.material.topology:
 the "conventional cell" (atoms + symmetry.wyckoff_sets) gives cell, symmetry
 and Wyckoff sets; otherwise MatID on the "original" gives all three; never
 mixed. Entries selected by label. One archive read per entry, no computation

@@ -102,7 +102,7 @@ def make_record(rep: Representative, n_entries_total: int, fp: str, *,
         # the representative entry's structure as its source gives it:
         # structure_source 'archive' (cell, symmetry and Wyckoff sets from the
         # archive) or 'matid' (all three from MatID). record["symmetry"] below
-        # is still recomputed with symmetry_engine (ACTION_PLAN.md decision 7)
+        # is still recomputed with symmetry_engine
         "structure": {"symbols": e["symbols"], "cell": e["cell"], "frac": e["frac"],
                       "conventional_source": e.get("conventional_source"),
                       "structure_source": e.get("structure_source"),

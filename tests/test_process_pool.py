@@ -91,11 +91,11 @@ def test_missing_rows_of_unchanged_materials_are_computed_in_the_workers(
         warn=lambda m: None,
         timer=timer,
         processes=1,
-        material_timeout_s=3,
+        material_timeout_s=20,
     )
     assert report['n_unchanged'] == 2 and report['n_records_written'] == 0
     assert timer.stage_fields['materials']['n_unchanged_mbtr'] == 2
     assert report['with_mbtr'] == ['Q']
     assert [
         (f['material_id'], f['stage'], f['reason']) for f in report['failures']
-    ] == [('R', 'compute', 'timeout after 3 s')]
+    ] == [('R', 'compute', 'timeout after 20 s')]

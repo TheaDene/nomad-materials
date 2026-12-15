@@ -10,7 +10,7 @@ import numpy as np
 MIN_SPACE_GROUP, MAX_SPACE_GROUP = 1, 230
 
 
-def check_structure(labels: Sequence[str], lattice_vectors_angstrom,
+def check_structure(labels: Sequence[str], lattice_vectors_angstrom,  # noqa: PLR0912 - one step-by-step procedure
                     space_group_number, wyckoff_sets: Sequence[dict],
                     formula: str | None = None) -> list[str]:
     """Why the structure is not consistent (empty: it is).

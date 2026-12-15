@@ -4,7 +4,7 @@ LocalArchiveSource (local_source.py; layout described there). The only code
 of the materials pipeline that needs the network when running locally.
 
     python -m nomad_materials.data_processing.materials_db.download \\
-        src/nomad_materials/alexandria.materials.json local_data/alexandria
+        alexandria.materials.json local_data/alexandria
 
 The config file is a *.materials.json: material_ids, and optionally
 max_per_material (default 200, as the parser; 0 = all entries), query and
@@ -132,7 +132,7 @@ def _nomad_version(api: str) -> str | None:
         return None
 
 
-def download(client, out: os.PathLike, material_ids, *, query: dict | None = None,
+def download(client, out: os.PathLike, material_ids, *, query: dict | None = None,  # noqa: PLR0912, PLR0915 - one step-by-step procedure
              max_per_material: int = 200, api: str = "", batch: int = 50,
              refresh_index: bool = False, pause_s: float = 0.0,
              rate_limit_waits_s=RATE_LIMIT_WAITS_S,

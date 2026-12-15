@@ -84,7 +84,7 @@ _SYM_TO_Z = None
 
 
 def _sym_to_z(sym: str) -> int:
-    global _SYM_TO_Z
+    global _SYM_TO_Z  # noqa: PLW0603 - lazily filled module cache
     if _SYM_TO_Z is None:
         if _HAVE_ASE:
             _SYM_TO_Z = {s: i for i, s in enumerate(_ASE_SYM)}
@@ -109,7 +109,8 @@ def _hill_order(symbols):
 
 
 def formula_hill(counts):
-    return ''.join(f"{s}{counts[s] if counts[s] > 1 else ''}" for s in _hill_order(counts))
+    return ''.join(f"{s}{counts[s] if counts[s] > 1 else ''}"
+                   for s in _hill_order(counts))
 
 
 # --------------------------------------------------------------------------- #
@@ -248,7 +249,7 @@ _STRUCT_NAME_SET = ...  # lazily resolved
 
 
 def _safe_structure_name(name, logger=None):
-    global _STRUCT_NAME_SET
+    global _STRUCT_NAME_SET  # noqa: PLW0603 - lazily filled module cache
     if name is None:
         return None
     if _STRUCT_NAME_SET is ...:
@@ -303,14 +304,15 @@ def _assemble(*, spg_no, intl, hall_number, hall_symbol, point_group,
         'wyckoff_sets': wyckoff_sets,
     }
 
+    volume = params['volume']
     topology0 = {
         'n_atoms': n_atoms,
         'bravais_lattice': brav,
         'pearson_symbol': (f'{brav}{n_atoms}' if brav else None),
         'cell': {
             **params,
-            'atomic_density': (n_atoms / params['volume']) if params['volume'] else None,
-            'mass_density': (tot_mass_kg / params['volume']) if params['volume'] else None,
+            'atomic_density': (n_atoms / volume) if volume else None,
+            'mass_density': (tot_mass_kg / volume) if volume else None,
         },
         'symmetry': topo_sym,
     }
@@ -324,7 +326,8 @@ def _spglib_origin_transform(numbers, positions_ang, cell_ang):
         cell = np.asarray(cell_ang, float)
         frac = np.linalg.solve(cell.T, np.asarray(positions_ang, float).T).T % 1.0
         ds = spglib.get_symmetry_dataset((cell, frac, [int(z) for z in numbers]))
-        get = (lambda k: getattr(ds, k)) if not isinstance(ds, dict) else (lambda k: ds[k])
+        get = ((lambda k: getattr(ds, k)) if not isinstance(ds, dict)
+               else (lambda k: ds[k]))
         return (np.asarray(get('origin_shift'), float).tolist(),
                 np.asarray(get('transformation_matrix'), float).tolist())
     except Exception:  # noqa: BLE001
@@ -571,7 +574,8 @@ def space_group_number(numbers, positions_ang, cell_ang):
         cell = np.asarray(cell_ang, float)
         frac = np.linalg.solve(cell.T, np.asarray(positions_ang, float).T).T % 1.0
         ds = spglib.get_symmetry_dataset((cell, frac, [int(z) for z in numbers]))
-        get = (lambda k: getattr(ds, k)) if not isinstance(ds, dict) else (lambda k: ds[k])
+        get = ((lambda k: getattr(ds, k)) if not isinstance(ds, dict)
+               else (lambda k: ds[k]))
         return int(get('number'))
     except Exception:
         return None
@@ -616,7 +620,8 @@ def representative_structure(st, engine='auto', logger=None):
         except Exception as exc:  # noqa: BLE001
             _warn_once(logger, 'repstruct_matidfail',
                        f'MatID conventional-cell conversion failed ({exc!r}); '
-                       + ('falling back to spglib.' if want_spglib else 'using raw cell.'))
+                       + ('falling back to spglib.' if want_spglib
+                          else 'using raw cell.'))
 
     if conv_num is None and want_spglib:
         try:

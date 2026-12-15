@@ -1,6 +1,6 @@
 # nomad-materials/src/nomad_materials/schema_packages/materials_schema.py
 """Schema of the Materials entries. A MaterialsEntry keeps everything in its
-own data section. The documented exceptions (ACTION_PLAN.md, Invariants):
+own data section. The only exceptions (the invariants of the plugin):
 normalize copies the data section's elements into
 ``results.material.elements`` (the Materials app's periodic-table filter;
 NOMAD 2.0.1 does not index list-valued plugin quantities) and the resolved
@@ -488,8 +488,8 @@ class MaterialsEntry(PlotSection, Schema):
 
 def copy_elements_to_results(entry: MaterialsEntry, archive) -> None:
     """results.material = Material(elements) and nothing else: for the
-    periodic-table filter of the Materials app (ACTION_PLAN.md,
-    Invariants). Without elements nothing is written."""
+    periodic-table filter of the Materials app (see the module
+    docstring). Without elements nothing is written."""
     from nomad.datamodel.results import Material, Results
 
     if not entry.elements:

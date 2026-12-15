@@ -6,7 +6,6 @@ so several neighbours lie outside the built set. No network, no dscribe
 import json
 import math
 
-import numpy as np
 import pytest
 
 pytest.importorskip("matid")
@@ -94,8 +93,9 @@ def edges_of(fig):
 
 
 def neighbours(child, k=K):
-    rows = sorted(child.data.neighbourhood.nearest_neighbors.rows(), key=lambda n: n["rank"])
-    return [n for n in rows if n["descriptor"] == child.data.neighbourhood.descriptor][:k]
+    hood = child.data.neighbourhood
+    rows = sorted(hood.nearest_neighbors.rows(), key=lambda n: n["rank"])
+    return [n for n in rows if n["descriptor"] == hood.descriptor][:k]
 
 
 def test_one_figure_per_entry_one_hop(children):

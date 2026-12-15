@@ -74,6 +74,7 @@ GRAPH_X = 0.64                  # paper-x: graph and curve on the left ...
 SIDE_X = 0.67                   # ... legend and explanation on the right
 CURVE_DOMAIN = (0.0, 0.25)       # paper-y of the similarity-vs-rank panel
 LEGEND_ROW_PX = 21              # height of one legend row (marker-size note under it)
+SECOND_HOP = 2                  # hop of the neighbours' neighbours
 CURVE_MIN_PAD = 0.002           # y padding when all similarities are equal
 RING_LEVELS = (0.99, 0.98, 0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1)
 MAX_RINGS = 3
@@ -120,7 +121,7 @@ def _size(n_entries, hop: int = 1) -> float:
     """Marker diameter: grows with log n_entries; second neighbours smaller."""
     base = 8.0 if not n_entries else min(
         26.0, 8.0 + 5.0 * math.log10(max(1, int(n_entries))))
-    return round(base * (0.7 if hop == 2 else 1.0), 1)
+    return round(base * (0.7 if hop == SECOND_HOP else 1.0), 1)
 
 
 def _text_position(a: float) -> str:
@@ -199,7 +200,7 @@ def _r(x: float) -> float:
     return round(float(x), DIGITS)
 
 
-def ego_graph_figure(centre_id: str, nodes: dict, *, k: int = KNN_K,
+def ego_graph_figure(centre_id: str, nodes: dict, *, k: int = KNN_K,  # noqa: PLR0912, PLR0915 - one step-by-step procedure
                      two_hops: bool = False, url_of=None,
                      title: str | None = None) -> dict:
     """Plotly figure JSON. ``nodes``: material_id -> Node for the centre and
@@ -302,7 +303,8 @@ def ego_graph_figure(centre_id: str, nodes: dict, *, k: int = KNN_K,
                        "color": COLOURS[cat],
                        # unknown: an open grey circle, so it is not the centre
                        "symbol": "circle-open" if cat == "unknown" else "circle",
-                       "opacity": [0.55 if hop[m] == 2 else 1.0 for m in ids],
+                       "opacity": [0.55 if hop[m] == SECOND_HOP else 1.0
+                                   for m in ids],
                        "line": {"width": 2 if cat == "unknown" else 0}},
             # labels on the first neighbours only (the centre is this entry;
             # second neighbours are too many: hover)

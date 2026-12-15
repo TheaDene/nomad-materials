@@ -9,9 +9,9 @@ shows it; errors land in the processing log with the API's own message.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Iterator, Optional
 
 from .nomad_data import ARCHIVE_REQUIRED
 
@@ -25,6 +25,7 @@ INDEX_PAGE_LADDER = (5000, 1000, 200)
 TRANSIENT_STATUS = {429, 502, 503, 504}
 HTTP_INTERNAL_SERVER_ERROR = 500
 HTTP_TOO_MANY_REQUESTS = 429
+HTTP_BAD_REQUEST = 400
 
 
 class TransientAPIError(RuntimeError):
@@ -68,7 +69,7 @@ def _retry_after(response) -> float | None:
 
 
 class NomadClient:
-    def __init__(self, api: str = CENTRAL_API, token: Optional[str] = None,
+    def __init__(self, api: str = CENTRAL_API, token: str | None = None,
                  attempts: int = 5, backoff_s: float = 10.0,
                  rate_limit_max_wait_s: float = 300.0,
                  rate_limit_base_s: float = 5.0, rate_limit_max_sleep_s: float = 120.0):
@@ -134,7 +135,8 @@ class NomadClient:
                     raise RateLimitAPIError(
                         f"POST {url}: 429 Too Many Requests; waited "
                         f"{self.rate_limit_waited_s:.0f} s of at most "
-                        f"{self.rate_limit_max_wait_s:.0f} s, next wait {wait_s:.0f} s; "
+                        f"{self.rate_limit_max_wait_s:.0f} s, "
+                        f"next wait {wait_s:.0f} s; "
                         "retry later instead of reducing the archive batch")
                 self.rate_limit_waited_s += wait_s
                 if self.on_wait is not None:
@@ -142,7 +144,8 @@ class NomadClient:
                 delay_s = wait_s
                 continue
             if r.status_code in TRANSIENT_STATUS:
-                last = f"{r.status_code} {r.reason if hasattr(r, 'reason') else ''}".strip()
+                reason = r.reason if hasattr(r, 'reason') else ''
+                last = f"{r.status_code} {reason}".strip()
                 last_status = r.status_code
                 attempt += 1
                 delay_s = self.backoff_s * attempt
@@ -154,12 +157,13 @@ class NomadClient:
             if archive_decode_error:
                 raise ArchiveQueryDecodeError(
                     f"POST {url} -> {r.status_code}: {r.text[:500]}")
-            if r.status_code >= 400:
+            if r.status_code >= HTTP_BAD_REQUEST:
                 raise RuntimeError(f"POST {url} -> {r.status_code}: {r.text[:500]}")
             self._last_bytes = len(getattr(r, "content", b"") or b"")
             return r.json()
-        raise TransientAPIError(f"POST {url}: {last} ({self.attempts} attempts)"
-                                + (f", last status {last_status}" if last_status else ""))
+        status = f", last status {last_status}" if last_status else ""
+        raise TransientAPIError(
+            f"POST {url}: {last} ({self.attempts} attempts){status}")
 
     def iter_index(self, query: dict, *, owner: str = "public",
                    page_sizes: tuple = INDEX_PAGE_LADDER) -> Iterator[tuple[str, str]]:
@@ -198,7 +202,7 @@ class NomadClient:
                 return
 
     def fetch_archives(self, entry_ids: list[str], *, owner: str = "public",
-                       required: Optional[dict] = None,
+                       required: dict | None = None,
                        label: str = None) -> list[dict]:
         """The archive sections the pipeline needs (nomad_data.ARCHIVE_REQUIRED:
         everything of an entry in one read: results.material with its topology), or

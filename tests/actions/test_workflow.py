@@ -1,4 +1,4 @@
-"""The materials workflow (ACTION_PLAN.md step 6) on Temporal's time-skipping
+"""The materials workflow on Temporal's time-skipping
 test server, with the real activities and the fakes of conftest.py (fake
 NOMAD client, MBTR and uploads): the whole chain, parallel chunks,
 continue-as-new, polling, non-retryable errors, resuming a failed run."""

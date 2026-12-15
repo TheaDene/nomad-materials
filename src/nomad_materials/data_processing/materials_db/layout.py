@@ -36,7 +36,6 @@ from pathlib import Path
 
 from .jsonstore import JsonShardStore
 
-
 # k of the nearest-neighbour lists: ONE value for every kNN-derived quantity
 # (lists, mean similarity, in-degree, mutual neighbours, figures, app
 # titles). The parser entry point option ``k`` defaults to it; a k in a

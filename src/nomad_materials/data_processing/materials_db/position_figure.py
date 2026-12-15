@@ -74,6 +74,7 @@ HIST_X = (0.0, 0.56)
 HIST_Y = (0.0, 0.80)
 TILE_X = (0.62, 1.0)             # one column of three tiles
 N_TILES = 3
+LONG_TILE_VALUE = 8              # characters; longer values get a smaller font
 TILE_ROWS = tuple((1 - (i + 1) / N_TILES + 0.015, 1 - i / N_TILES - 0.015)
                   for i in range(N_TILES))
 TILE_FILL = "rgba(128,128,128,0.12)"
@@ -137,7 +138,8 @@ def position_figure(data, histogram: dict | None, k: int = KNN_K) -> dict:
              "font": {"size": 15}},
             {"text": f"<b>{val}</b>", "x": x0 + 0.015, "y": y0, "yshift": 4,
              # long values (Representative) smaller, beside their note
-             "yanchor": "bottom", "font": {"size": 26 if len(val) <= 8 else 21}},
+             "yanchor": "bottom",
+             "font": {"size": 26 if len(val) <= LONG_TILE_VALUE else 21}},
             {"text": note, "x": x1 - 0.015, "y": y0, "yshift": 7, "xanchor": "right",
              "yanchor": "bottom", "align": "right", "font": {"size": 14}}]
     for a in annotations:                   # defaults for the tile texts

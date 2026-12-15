@@ -36,8 +36,9 @@ def test_bulk_material_id_reproduces_nomad():
 # --------------------------------------------------------------------------- #
 def conventional_hit(eid, archive_mid, a=5.43):
     at = bulk("Si", "diamond", a=a, cubic=True)
+    results = si_diamond_results(at, archive_mid)
     return {"entry_id": eid, "archive": {"metadata": {"entry_id": eid},
-                                         "results": si_diamond_results(at, archive_mid)}}
+                                         "results": results}}
 
 
 class FakeClient:

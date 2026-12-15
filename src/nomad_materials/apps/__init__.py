@@ -185,7 +185,7 @@ MATERIALS = AppEntryPoint(
                         # results.material.elements: the one value a
                         # MaterialsEntry writes into results (NOMAD 2.0.1
                         # indexes no list-valued plugin quantity such as
-                        # data.elements; ACTION_PLAN.md, Invariants)
+                        # data.elements; see schema_packages/materials_schema.py)
                         MenuItemPeriodicTable(quantity='results.material.elements'),
                         MenuItemTerms(
                             quantity=f'data.reduced_formula#{entry_schema}'),

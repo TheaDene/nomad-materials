@@ -1,17 +1,6 @@
 import pytest
 
 
-@pytest.mark.skip(
-    reason='plugin template leftover: tests the nomad_encyclopedia '
-    'app, which this plugin does not have'
-)
-def test_importing_app():
-    # this will raise an exception if pydantic model validation fails for th app
-    from nomad_encyclopedia.apps import app_entry_point
-
-    assert app_entry_point.app.label == 'NewApp'
-
-
 def _quantities(obj):
     """Every quantity name the app configuration refers to."""
     if isinstance(obj, dict):
@@ -32,7 +21,7 @@ def test_the_materials_app_reads_only_searchable_quantities():
     """Every column, menu item and widget reads a scalar data quantity
     (NOMAD 2.0.1 indexes no list-valued plugin quantity; the API refuses a
     whole request that asks for one), or results.material.elements, the one
-    value a MaterialsEntry writes into results (ACTION_PLAN.md, Invariants)."""
+    value a MaterialsEntry writes into results (invariants: materials_schema.py)."""
     pytest.importorskip('nomad')
     from nomad_materials.apps import MATERIALS, entry_schema
     from nomad_materials.schema_packages.materials_schema import MaterialsEntry

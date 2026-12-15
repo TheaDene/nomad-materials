@@ -21,8 +21,8 @@ l2-normalised, so every row has |x|^2 = 2. Should that ever change, raise
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 import numpy as np
 import scipy.sparse as sp
@@ -90,9 +90,14 @@ class Neighbours:
                  d2=self.d2, cos=self.cos)
 
     @classmethod
-    def load(cls, path) -> "Neighbours":
+    def load(cls, path) -> Neighbours:
         z = np.load(path, allow_pickle=False)
         return cls(z["ids"], z["nbr"], z["d2"], z["cos"])
+
+
+def _cat(parts: list, dtype) -> np.ndarray:
+    """np.concatenate(parts), or an empty array of ``dtype``."""
+    return np.concatenate(parts) if parts else np.zeros(0, dtype)
 
 
 def _drop_empty_columns(X: sp.csr_matrix) -> sp.csr_matrix:
@@ -122,7 +127,8 @@ class Pool:
             raise ValueError("pool ids must be unique and sorted")
         self.X = _drop_empty_columns(X.astype(dtype).tocsr())
         self.X.sort_indices()
-        self.sq = np.asarray(self.X.multiply(self.X).sum(axis=1)).ravel().astype(np.float64)
+        sq = self.X.multiply(self.X).sum(axis=1)
+        self.sq = np.asarray(sq).ravel().astype(np.float64)
         self._XT = None
 
     @property
@@ -134,7 +140,8 @@ class Pool:
     def positions(self, mids: Iterable[str]) -> np.ndarray:
         mids = np.asarray(list(mids), dtype=str)
         pos = np.searchsorted(self.ids, mids)
-        ok = (pos < len(self.ids)) & (self.ids[np.minimum(pos, len(self.ids) - 1)] == mids)
+        last = len(self.ids) - 1
+        ok = (pos < len(self.ids)) & (self.ids[np.minimum(pos, last)] == mids)
         if not ok.all():
             raise KeyError(f"not in pool: {mids[~ok][:5].tolist()}")
         return pos
@@ -173,9 +180,8 @@ def knn_query(pool: Pool, qpos: np.ndarray, k: int, *, oversample: int = 0,
         r, c, dot = r[keep], c[keep], dot[keep]
         d2 = np.maximum(pool.sq[qpos[r]] + pool.sq[c] - 2.0 * dot, 0.0)
         R.append(r), C.append(c), D2.append(d2), DOT.append(dot)
-    cat = (lambda a, t: np.concatenate(a) if a else np.zeros(0, t))
-    return _assemble(pool, qpos, cat(R, np.int64), cat(C, np.int64),
-                     cat(D2, float), cat(DOT, float), k)
+    return _assemble(pool, qpos, _cat(R, np.int64), _cat(C, np.int64),
+                     _cat(D2, float), _cat(DOT, float), k)
 
 
 def knn_all(pool: Pool, k: int, **kw) -> Neighbours:
@@ -260,7 +266,8 @@ def _top_k(qids, r, cand, d2, dot, sq_q, sq_c, k) -> Neighbours:
     COS = np.full((nq, k), np.nan)
     if len(r):
         order = np.lexsort((cand, d2, r))
-        r, cand, d2, dot, sq_q, sq_c = (a[order] for a in (r, cand, d2, dot, sq_q, sq_c))
+        r, cand, d2, dot, sq_q, sq_c = (
+            a[order] for a in (r, cand, d2, dot, sq_q, sq_c))
         start = np.searchsorted(r, r)
         slot = np.arange(len(r)) - start
         keep = slot < k
@@ -301,8 +308,7 @@ def knn_against_block(index: BlockIndex, queries, qids, k: int, *,
         C.append(S.indices.astype(np.int64))
         DOT.append(S.data.astype(np.float64))
     sq_q_all = np.concatenate(SQ) if SQ else np.zeros(0)
-    cat = (lambda a, t: np.concatenate(a) if a else np.zeros(0, t))
-    r, c, dot = cat(R, np.int64), cat(C, np.int64), cat(DOT, float)
+    r, c, dot = _cat(R, np.int64), _cat(C, np.int64), _cat(DOT, float)
     cand = index.ids[c] if len(c) else np.zeros(0, dtype=index.ids.dtype)
     keep = cand != qids[r]                      # self excluded
     r, c, cand, dot = r[keep], c[keep], cand[keep], dot[keep]

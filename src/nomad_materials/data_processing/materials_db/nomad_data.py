@@ -42,7 +42,6 @@ degrees, the units the offline scripts and the schema JSON use.
 from __future__ import annotations
 
 import math
-from typing import Optional
 
 import numpy as np
 
@@ -103,7 +102,7 @@ def sorted_cellpar(cellpar) -> list[float]:
     return np.concatenate([np.sort(cp[:3])[::-1], np.sort(cp[3:])[::-1]]).tolist()
 
 
-def conventional_from_topology(atoms: dict) -> Optional[dict]:
+def conventional_from_topology(atoms: dict) -> dict | None:
     """The conventional cell's topology atoms (SI) -> {symbols, cell [A],
     frac, cellpar [A, deg]}, or None if incomplete or degenerate."""
     try:
@@ -125,7 +124,7 @@ def conventional_from_topology(atoms: dict) -> Optional[dict]:
             "cellpar": sorted_cellpar(_cellpar_from_vectors(cell))}
 
 
-def follow_reference(archive: dict, ref) -> Optional[dict]:
+def follow_reference(archive: dict, ref) -> dict | None:
     """The node an in-archive reference ('/run/0/system/15/atoms' or
     '#/run/...') points to in a hit's archive, or None (other archive, not
     resolved, missing)."""
@@ -144,7 +143,7 @@ def follow_reference(archive: dict, ref) -> Optional[dict]:
     return node if isinstance(node, dict) else None
 
 
-def topology_entry(topology: list, label: str) -> tuple[Optional[dict], Optional[int]]:
+def topology_entry(topology: list, label: str) -> tuple[dict | None, int | None]:
     """(entry, index) of the first topology entry with ``label``."""
     for i, t in enumerate(topology or []):
         if isinstance(t, dict) and t.get("label") == label:
@@ -152,7 +151,7 @@ def topology_entry(topology: list, label: str) -> tuple[Optional[dict], Optional
     return None, None
 
 
-def topology_atoms(archive: dict, entry: Optional[dict]) -> Optional[dict]:
+def topology_atoms(archive: dict, entry: dict | None) -> dict | None:
     """The atoms of a topology entry: inline, or behind atoms_ref when the
     hit holds the referenced system."""
     if not entry:
@@ -163,7 +162,7 @@ def topology_atoms(archive: dict, entry: Optional[dict]) -> Optional[dict]:
     return atoms
 
 
-def last_system(archive: dict) -> tuple[Optional[dict], Optional[bool]]:
+def last_system(archive: dict) -> tuple[dict | None, bool | None]:
     """(atoms, is_representative) of run[0].system[-1] in an ARCHIVE_REQUIRED
     hit (the template returns that one system); (None, None) without."""
     runs = archive.get("run") or []
@@ -177,7 +176,7 @@ def last_system(archive: dict) -> tuple[Optional[dict], Optional[bool]]:
     return atoms, systems[-1].get("is_representative")
 
 
-def archive_material_id(hit: dict) -> Optional[str]:
+def archive_material_id(hit: dict) -> str | None:
     """results.material.material_id as written in the archive (may be None,
     and may differ from the material_id the search index has for the entry)."""
     return ((((hit.get("archive") or {}).get("results") or {}).get("material") or {})
@@ -199,7 +198,7 @@ def wyckoff_entry(letter, element, indices, x=None, y=None, z=None) -> dict:
     return entry
 
 
-def wyckoff_sets_from_archive(sets) -> Optional[list[dict]]:
+def wyckoff_sets_from_archive(sets) -> list[dict] | None:
     """The conventional cell's symmetry.wyckoff_sets -> list of wyckoff_entry, or None
     when there are none or one has no letter."""
     out = []
@@ -223,7 +222,7 @@ def space_groups_differ(a: dict, b: dict) -> bool:
                for x, y in zip(_space_group(a), _space_group(b)))
 
 
-def parse_hit(hit: dict) -> Optional[dict]:
+def parse_hit(hit: dict) -> dict | None:
     """One ARCHIVE_REQUIRED hit -> the fetched entry (no computation), or None
     without an entry_id. ``material_id`` is the ARCHIVE's (None if missing);
     the pipeline groups entries by the material_id they were queried for.
@@ -267,7 +266,8 @@ def parse_hit(hit: dict) -> Optional[dict]:
             "material": list(_space_group(mat["symmetry"])),
             "conventional_cell": list(_space_group(conv_sym))}
 
-    cell = conventional_from_topology(topology_atoms(arch, conv) or {}) if conv else None
+    cell = (conventional_from_topology(topology_atoms(arch, conv) or {})
+            if conv else None)
     wyckoff = wyckoff_sets_from_archive(conv_sym.get("wyckoff_sets"))
     if cell and wyckoff:
         rec["archive_structure"] = {
@@ -282,7 +282,7 @@ def parse_hit(hit: dict) -> Optional[dict]:
     return rec
 
 
-def _matid_input(arch: dict, topology: list, orig: Optional[dict], missing) -> dict:
+def _matid_input(arch: dict, topology: list, orig: dict | None, missing) -> dict:  # noqa: PLR0911 - one step-by-step procedure
     """{original_atoms, matid_input} or {no_structure: reason}."""
     last_atoms, flag = last_system(arch)
     lacks = ", ".join(missing)
@@ -313,7 +313,7 @@ def _matid_input(arch: dict, topology: list, orig: Optional[dict], missing) -> d
                                                    if flag else " (no flag)")}
 
 
-def matid_structure(atoms: dict) -> tuple[Optional[dict], str]:
+def matid_structure(atoms: dict) -> tuple[dict | None, str]:
     """The original structure's atoms (archive JSON, SI) -> ({symbols, cell,
     frac, cellpar, symmetry, wyckoff_sets}, "") all from MatID, or (None,
     reason).
@@ -354,7 +354,7 @@ def matid_structure(atoms: dict) -> tuple[Optional[dict], str]:
             "wyckoff_sets": wyckoff}, ""
 
 
-def resolve_structure(fetched: dict, method: str = "") -> tuple[Optional[dict], str]:
+def resolve_structure(fetched: dict, method: str = "") -> tuple[dict | None, str]:
     """The entry for the representative selection from a fetched entry
     (parse_hit): cell, symmetry and Wyckoff sets from the conventional cell
     if it has atoms and Wyckoff sets, else all from MatID on the original

@@ -379,8 +379,8 @@ def test_the_download_waits_out_rate_limits(tmp_path):
     assert archive_store(tmp_path / "again" / "data").stored_keys() == {"q1"}
 
 
-def test_the_download_sorts_the_archives_by_material_and_readers_keep_few_shards(tmp_path,
-                                                                      monkeypatch):
+def test_the_download_sorts_the_archives_by_material_and_readers_keep_few_shards(
+        tmp_path, monkeypatch):
     monkeypatch.setattr(D, "ARCHIVES_PER_SHARD", 1)      # a shard per entry
     _download(tmp_path, mids=("Q",), batch=1)
     _download(tmp_path, mids=("Q", "R"), batch=1)          # a second run

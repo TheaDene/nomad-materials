@@ -1,4 +1,4 @@
-"""Activities of the materials action (ACTION_PLAN.md step 5): all I/O and
+"""Activities of the materials action: all I/O and
 computation, synchronous (NOMAD's worker runs them in its thread pool).
 
 Every activity

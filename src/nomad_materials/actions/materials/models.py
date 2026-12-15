@@ -26,6 +26,8 @@ MATERIAL_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 # separators between pasted ids: commas and any whitespace (spaces, tabs,
 # newlines)
 ID_SEPARATORS = re.compile(r'[,\s]+')
+# invalid tokens quoted in the error message
+MAX_SHOWN_BAD_IDS = 5
 
 
 def parse_material_ids_text(text: str) -> list[str]:
@@ -36,8 +38,9 @@ def parse_material_ids_text(text: str) -> list[str]:
     ids = list(dict.fromkeys(t for t in ID_SEPARATORS.split(text or '') if t))
     bad = [t for t in ids if not MATERIAL_ID_RE.match(t)]
     if bad:
-        shown = ', '.join(repr(t) for t in bad[:5])
-        more = f' (and {len(bad) - 5} more)' if len(bad) > 5 else ''
+        shown = ', '.join(repr(t) for t in bad[:MAX_SHOWN_BAD_IDS])
+        more = (f' (and {len(bad) - MAX_SHOWN_BAD_IDS} more)'
+                if len(bad) > MAX_SHOWN_BAD_IDS else '')
         raise ValueError(
             f'material_ids_text: not material ids: {shown}{more}. Separate the '
             'ids by commas, spaces or newlines, without quotes or brackets.')

@@ -1,4 +1,4 @@
-"""Workflow of the materials action (ACTION_PLAN.md step 6): orchestration
+"""Workflow of the materials action: orchestration
 only. Runs in Temporal's workflow sandbox, so it is deterministic and
 imports nothing heavy; all I/O and computation happens in activities.py.
 

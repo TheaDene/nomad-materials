@@ -25,7 +25,7 @@ maintainers = [
 ]
 license = { file = "LICENSE" }
 dependencies = [
-    "nomad-lab>=1.3.0",
+    "nomad-lab>=2.0.1",
     # results.material.topology[].atoms (structure viewer) only exists when
     # both schemas import (nomad/datamodel/results.py imports them together)
     "nomad-schema-plugin-run>=1.0.4",
@@ -37,7 +37,15 @@ dependencies = [
 Repository = "https://github.com/TheaDene/nomad-materials"
 
 [project.optional-dependencies]
-dev = ["ruff", "pytest", "structlog"]
+dev = [
+    "ruff",
+    "pytest",
+    "structlog",
+    # what a NOMAD deployment has: temporalio (the action's tests run its
+    # activities and workflow on Temporal's time-skipping test server) and
+    # nomad.infrastructure's imports (mongoengine), used by the Oasis tests
+    "nomad-lab[infrastructure]>=2.0.1",
+]
 # the materials pipeline (parser and CPU action worker): symmetry, MBTR, kNN
 cpu-action = [
     "matid>=2.2",
@@ -71,6 +79,9 @@ exclude = [
     "dist",
     "node_modules",
     "venv",
+    "venv_*",
+    # the old standalone pipeline (superseded by src/.../data_processing)
+    "dev",
 ]
 
 # Same as Black.
@@ -95,12 +106,19 @@ select = [
 ignore = [
     "F403", # 'from module import *' used; unable to detect undefined names
     "PLC0415", # `import` should be at the top-level of a file
+    # pipeline functions and activities pass settings explicitly
+    "PLR0913", # too many arguments
+    "PLR0917", # too many positional arguments
 ]
 
 fixable = ["ALL"]
 
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.per-file-ignores]
+# literal expected values are the point of a test
+"tests/**" = ["PLR2004"]
 
 # this is entirely optional, you can remove this if you wish to
 [tool.ruff.format]

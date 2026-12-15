@@ -28,9 +28,9 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Optional
 
 import numpy as np
 import scipy.sparse as sp
@@ -45,11 +45,11 @@ class Record:
     generation: int
     shard: str
     row: int = -1                   # row index inside the shard (ROW only)
-    entry_id: Optional[str] = None  # representative entry id
-    fingerprint: Optional[str] = None
+    entry_id: str | None = None  # representative entry id
+    fingerprint: str | None = None
     elements: list = field(default_factory=list)
-    reason: Optional[str] = None
-    nnz: Optional[int] = None       # non-zero values of the row (ROW only)
+    reason: str | None = None
+    nnz: int | None = None       # non-zero values of the row (ROW only)
 
 
 class StoreConfigError(RuntimeError):
@@ -58,7 +58,7 @@ class StoreConfigError(RuntimeError):
 
 class FeatureStore:
     def __init__(self, root: os.PathLike, config_hash: str, n_features: int,
-                 info: Optional[dict] = None):
+                 info: dict | None = None):
         """Open the store at ``root``, creating it if needed.
 
         Refuses to open a store built with a different descriptor config:
@@ -73,7 +73,8 @@ class FeatureStore:
         cfg = self.root / "store.json"
         if cfg.exists():
             old = json.loads(cfg.read_text())
-            if old["config_hash"] != config_hash or old["n_features"] != self.n_features:
+            if (old["config_hash"] != config_hash
+                    or old["n_features"] != self.n_features):
                 raise StoreConfigError(
                     f"{self.root} holds rows for config {old['config_hash']} "
                     f"({old['n_features']} features); this run uses {config_hash} "
@@ -89,7 +90,7 @@ class FeatureStore:
     # ------------------------------------------------------------------ #
     # writing
     # ------------------------------------------------------------------ #
-    def writer(self, generation: int, tag: str, flush_every: int = 500) -> "ShardWriter":
+    def writer(self, generation: int, tag: str, flush_every: int = 500) -> ShardWriter:
         return ShardWriter(self, int(generation), tag, flush_every)
 
     # ------------------------------------------------------------------ #
@@ -118,16 +119,17 @@ class FeatureStore:
                              elements=r.get("elements") or [],
                              reason=r.get("reason"), nnz=r.get("nnz"))
                 prev = latest.get(rec.material_id)
-                if prev is None or (rec.generation, rec.shard) >= (prev.generation, prev.shard):
+                if prev is None or ((rec.generation, rec.shard)
+                                    >= (prev.generation, prev.shard)):
                     latest[rec.material_id] = rec
         return latest
 
-    def live(self, state: Optional[dict[str, Record]] = None) -> dict[str, Record]:
+    def live(self, state: dict[str, Record] | None = None) -> dict[str, Record]:
         st = self.state() if state is None else state
         return {m: r for m, r in st.items() if r.kind == ROW}
 
-    def load_matrix(self, material_ids: Optional[Iterable[str]] = None,
-                    state: Optional[dict[str, Record]] = None):
+    def load_matrix(self, material_ids: Iterable[str] | None = None,
+                    state: dict[str, Record] | None = None):
         """CSR (n x n_features) of the live rows, in sorted material_id order
         (or in the given order). Returns (X, records). Each shard is opened
         once; peak RAM is the result plus one shard."""
@@ -176,9 +178,9 @@ class FeatureStore:
                 out[i] = int(counts[recs[i].row])
         return out
 
-    def plan_blocks(self, block_rows: Optional[int] = None,
-                    max_block_nnz: Optional[int] = None,
-                    state: Optional[dict[str, Record]] = None) -> list[list[Record]]:
+    def plan_blocks(self, block_rows: int | None = None,
+                    max_block_nnz: int | None = None,
+                    state: dict[str, Record] | None = None) -> list[list[Record]]:
         """The live rows in sorted material_id order, cut into consecutive
         blocks of at most ``block_rows`` rows and/or ``max_block_nnz``
         non-zero values. Neither given: one block with everything."""
@@ -192,7 +194,8 @@ class FeatureStore:
         for i, r in enumerate(recs):
             n = nnz[i] if nnz is not None else 0
             full = ((block_rows is not None and len(cur) >= block_rows)
-                    or (max_block_nnz is not None and cur and cur_nnz + n > max_block_nnz))
+                    or (max_block_nnz is not None and cur
+                        and cur_nnz + n > max_block_nnz))
             if full:
                 blocks.append(cur)
                 cur, cur_nnz = [], 0
@@ -202,9 +205,9 @@ class FeatureStore:
         return blocks
 
     # ------------------------------------------------------------------ #
-    def compact(self, generation: int, keep: Optional[Iterable[str]] = None,
-                rows_per_shard: Optional[int] = None,
-                blocks: Optional[list[list[str]]] = None) -> str:
+    def compact(self, generation: int, keep: Iterable[str] | None = None,
+                rows_per_shard: int | None = None,
+                blocks: list[list[str]] | None = None) -> str:
         """Fold all live rows and rejections into new shards, sorted by
         material_id, and delete every older shard. Tombstones are dropped:
         after compaction a removed material is simply absent. With ``keep``,
@@ -252,8 +255,9 @@ class FeatureStore:
         for stem in old:
             if stem in new:
                 continue
-            for suffix in (".meta.json", ".features.npz"):  # meta first: shard
-                (self.shard_dir / f"{stem}{suffix}").unlink(missing_ok=True)  # stops counting
+            # meta first: the shard stops counting
+            for suffix in (".meta.json", ".features.npz"):
+                (self.shard_dir / f"{stem}{suffix}").unlink(missing_ok=True)
         return ",".join(w.written)
 
 
@@ -262,7 +266,8 @@ class ShardWriter:
     close). Use as a context manager; an exception inside the block discards
     the unflushed buffer instead of writing a partial shard."""
 
-    def __init__(self, store: FeatureStore, generation: int, tag: str, flush_every: int):
+    def __init__(self, store: FeatureStore, generation: int, tag: str,
+                 flush_every: int):
         if "_" in tag or "/" in tag:
             raise ValueError("tag must not contain '_' or '/'")
         self.store, self.generation, self.tag = store, generation, tag
@@ -280,10 +285,12 @@ class ShardWriter:
             self.flush()
         return False
 
-    def add_row(self, material_id, row, *, entry_id=None, fingerprint=None, elements=()):
+    def add_row(self, material_id, row, *, entry_id=None, fingerprint=None,
+                elements=()):
         row = sp.csr_matrix(row)
         if row.shape != (1, self.store.n_features):
-            raise ValueError(f"row shape {row.shape}, expected (1, {self.store.n_features})")
+            raise ValueError(
+                f"row shape {row.shape}, expected (1, {self.store.n_features})")
         self._records.append({"material_id": material_id, "kind": ROW,
                               "row": len(self._rows), "entry_id": entry_id,
                               "fingerprint": fingerprint, "elements": list(elements),

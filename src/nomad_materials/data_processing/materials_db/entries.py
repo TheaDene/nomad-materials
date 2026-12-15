@@ -115,7 +115,7 @@ def resolved_structure(record: dict):
         labels=list(s['symbols']),
         scaled_positions=frac)
     # what NOMAD's topology node needs, computed here so that normalize only
-    # copies (ACTION_PLAN.md, Invariants)
+    # copies (invariants: schema_packages/materials_schema.py)
     for key, value in topology_node_values(s['symbols'], cell, frac).items():
         setattr(rs, key, value)
     for key in RESOLVED_SYMMETRY_FIELDS:
@@ -297,7 +297,7 @@ class EntryBuilder:
     # --------------------------------------------------------------------- #
     # helpers
     # --------------------------------------------------------------------- #
-    def _add_knn(self, materials, augment, knn_meta):
+    def _add_knn(self, materials, augment, knn_meta):  # noqa: PLR0912, PLR0915 - one step-by-step procedure
         """Populate data.neighbourhood: the summary and the nearest_neighbors table
         from the row's ``knn`` blob (the neighbour lists, rows.knn_blob) and
         the run's provenance ``knn_meta`` (entries._knn_meta)."""
@@ -493,7 +493,7 @@ def add_graph_stats(data, stats: dict | None):
     data.neighbourhood_graph = graph
 
 
-def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,
+def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,  # noqa: PLR0915 - one step-by-step procedure
                   entry_ids: dict | None = None, make_calc: Callable | None = None,
                   url_of: Callable | None = None, logger=None, timer=None) -> dict:
     """Fill ``archives`` (material_id -> EntryArchive) with the

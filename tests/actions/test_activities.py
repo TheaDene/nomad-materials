@@ -1,4 +1,4 @@
-"""Activities of the materials action (ACTION_PLAN.md step 5), called as
+"""Activities of the materials action, called as
 plain functions: fake NOMAD client (nomad_fakes), fake MBTR, fake uploads.
 
   * a whole run gives one archive file per material, with the entry ids of
@@ -8,7 +8,8 @@ plain functions: fake NOMAD client (nomad_fakes), fake MBTR, fake uploads.
     one;
   * resume refuses another user or another configuration;
   * the upload is created once, also after a crash between choosing its id
-    and creating it; processing is started once.
+    and creating it; processing is started once, and a group is sent to
+    NOMAD once, also after a crash around the request.
 """
 
 import hashlib
@@ -380,6 +381,51 @@ def test_upload_is_created_once_also_after_a_crash(env, tmp_path):
     assert A.create_upload(CreateUploadInput(run_id=RUN)).n_created == 0
 
 
+def _entries_written(n_chunks):
+    A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
+    A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
+    A.create_upload(CreateUploadInput(run_id=RUN))
+    for i in range(n_chunks):
+        A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=i))
+
+
+def _finish_processing():
+    status = A.start_processing(StartProcessingInput(run_id=RUN))
+    while not status.done:
+        status = A.get_processing_status(GetProcessingStatusInput(run_id=RUN))
+    return A.finalize_run(FinalizeRunInput(run_id=RUN))
+
+
+@pytest.mark.parametrize('nomad_got_it', [False, True])
+def test_a_crash_around_the_processing_request_sends_the_group_once(
+        env, tmp_path, monkeypatch, nomad_got_it):
+    """The worker dies while asking NOMAD to process a group: before NOMAD
+    got the request (the retry sends it), or after (the retry only notes
+    that it started). Either way NOMAD processes the group exactly once."""
+    uploads = env(tmp_path, polls=2)
+    out = start()
+    materials_phase(out.n_chunks)
+    _entries_written(out.n_chunks)
+    real = uploads.update_and_process
+
+    def crash(*args):
+        if nomad_got_it:
+            real(*args)
+        monkeypatch.setattr(uploads, 'update_and_process', real)
+        raise RuntimeError('worker killed')
+
+    monkeypatch.setattr(uploads, 'update_and_process', crash)
+    with pytest.raises(RuntimeError, match='worker killed'):
+        A.start_processing(StartProcessingInput(run_id=RUN))
+    st = json.loads(run_dir(tmp_path).group_processing_file(0).read_text())
+    assert st['requested'] and 'started' not in st
+    result = _finish_processing()
+    assert uploads.processed == [GROUP]
+    assert result.n_sent == 2 and result.n_failures == 0
+    assert sorted(uploads.uploads[GROUP]['files']) == ['Q/Q.archive.json',
+                                                       'R/R.archive.json']
+
+
 def test_processing_is_started_once(env, tmp_path):
     uploads = env(tmp_path, polls=3)
     out = start()
@@ -499,12 +545,13 @@ def test_a_hanging_material_times_out_and_the_chunk_completes(
 ):
     """Q and R in one chunk; R's computation never ends. Its worker process
     is killed after material_timeout_s, R is a failure (stage compute), Q is
-    computed and gets its entry."""
+    computed and gets its entry. (The timeout also covers the first task's
+    lazy imports in a new worker: a few seconds on a loaded CI machine.)"""
     import time
 
     from nomad_fakes import HangingCalc
 
-    env(tmp_path, chunk_size=2, compute_processes=1, material_timeout_s=3)
+    env(tmp_path, chunk_size=2, compute_processes=1, material_timeout_s=20)
     monkeypatch.setattr(A, 'MAKE_CALC', HangingCalc)
     t0 = time.monotonic()
     out = start()
@@ -518,7 +565,7 @@ def test_a_hanging_material_times_out_and_the_chunk_completes(
         json.loads(x) for x in run_dir(tmp_path).all_failures.read_text().splitlines()
     ]
     assert {(f['material_id'], f['stage'], f['reason']) for f in failures} == {
-        ('R', 'compute', 'timeout after 3 s')
+        ('R', 'compute', 'timeout after 20 s')
     }
     assert result.n_entries == 1 and result.n_failures == 1
     assert sorted(archives(tmp_path)) == ['group-00000/Q/Q.archive.json']

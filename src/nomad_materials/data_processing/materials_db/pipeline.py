@@ -47,14 +47,18 @@ import json
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Callable, Iterable
+from pathlib import Path
 
 import numpy as np
-from pathlib import Path
-from typing import Callable, Iterable
 
 from .layout import KNN_K
-from .nomad_data import (FETCH_VERSION, parse_hit, representative_structure_json,
-                         resolve_structure)
+from .nomad_data import (
+    FETCH_VERSION,
+    parse_hit,
+    representative_structure_json,
+    resolve_structure,
+)
 from .representative import select_representative
 from .store import REJECTED, ROW, FeatureStore
 from .timing import PipelineTimer
@@ -136,7 +140,7 @@ def _throttle(min_interval_s: float, sleep, clock):
     return before
 
 
-def fetch_entries(fetch: Callable, ids: list[str], cache: Path, *, batch: int = 50,
+def fetch_entries(fetch: Callable, ids: list[str], cache: Path, *, batch: int = 50,  # noqa: PLR0912, PLR0915 - one step-by-step procedure
                   min_batch: int = 5, log=print, stats: dict = None,
                   min_interval_s: float = 0.0, sleep=time.sleep,
                   clock=time.monotonic) -> tuple[dict, dict]:
@@ -554,7 +558,8 @@ def fetch_materials(client, material_ids: Iterable[str], root, settings=None, *,
     # 1. index: one paginated scan for all material_ids
     with timer.stage("query_index", n_material_ids=len(ids)) as t:
         n0 = _n_requests(client)
-        sample, totals = sample_index(client.iter_index(scan), settings.max_per_material)
+        sample, totals = sample_index(client.iter_index(scan),
+                                      settings.max_per_material)
         t.update(n_requests=_n_requests(client) - n0, n_hits=sum(totals.values()))
     index_s = timer.stages["query_index"]
     sample = {m: v for m, v in sample.items() if m in set(ids)}
@@ -638,7 +643,7 @@ _WORKER_CALC = None
 
 def init_compute_worker(make_calc, species):
     """Initializer of a compute worker process: one MBTR calculator."""
-    global _WORKER_CALC
+    global _WORKER_CALC  # noqa: PLW0603 - lazily filled module cache
     _WORKER_CALC = make_calc(species)
 
 
@@ -795,7 +800,7 @@ class _Precomputed:
         return _R()
 
 
-def compute_materials(fetched: dict, root, settings=None, *, work: Path,
+def compute_materials(fetched: dict, root, settings=None, *, work: Path,  # noqa: PLR0912, PLR0915 - one step-by-step procedure
                       make_calc: Callable = EntryMBTR, source: str = "", log=print,
                       warn=None, timer: PipelineTimer = None, processes: int = 0,
                       material_timeout_s: float | None = None) -> dict:
@@ -1091,7 +1096,8 @@ def process_materials(client, material_ids: Iterable[str], root, settings=None, 
 
 def run_pipeline(work: Path, client, material_ids: Iterable[str], *, query: dict = None,
                  max_per_material: int = 200, k: int = KNN_K, species: str = "all",
-                 min_samples: int = 10, make_calc: Callable = EntryMBTR, source: str = "",
+                 min_samples: int = 10, make_calc: Callable = EntryMBTR,
+                 source: str = "",
                  log=print, warn=None, timer: PipelineTimer = None,
                  force_recompute: bool = False, store_dir: Path = None):
     """process_materials + compute_neighbours for ``material_ids`` in one

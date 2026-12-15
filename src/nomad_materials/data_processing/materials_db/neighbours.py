@@ -136,7 +136,7 @@ def compute_neighbours(root, settings: MaterialsSettings | None = None, *,
                  max_block_nnz=limit, block_rows=settings.knn_block_rows)
     report = {"n_pool": len(live), "n_query": len(qids), "n_blocks": len(blocks),
               "descriptor_hash": calc.hash}
-    if len(live) < 2 or not qids:
+    if len(live) <= 1 or not qids:
         if not qids:
             return report
         blocks = []                      # one material: nothing to compare with
