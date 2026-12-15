@@ -14,7 +14,7 @@ classifiers = [
 ]
 name = "nomad-materials"
 description = "Nomad Materials plugin"
-version = "0.4.0"
+version = "0.5.0"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [

@@ -330,6 +330,9 @@ def resolve_species(spec: str, reps: dict) -> list[str]:
 
 
 NORM_TOLERANCE = 1e-4
+# MBTR rows are saved to the store in shards of this many: after a crash,
+# the materials of the saved shards are not computed again
+MBTR_FLUSH_EVERY = 50
 
 
 def row_sq_norm(row) -> float:
@@ -372,7 +375,8 @@ def describe_all(reps: dict, calc, store: FeatureStore, *, log=print, warn=None,
     n = {"computed": 0, "reused": 0, "failed": 0, "failed_cached": 0}
     # unique tag: runs of other files may write to a shared store at the same time
     tag = f"run-{uuid.uuid4().hex[:12]}"
-    with store.writer(time.time_ns() // 1000, tag, flush_every=50) as w:
+    with store.writer(time.time_ns() // 1000, tag,
+                      flush_every=MBTR_FLUSH_EVERY) as w:
         for mid in sorted(reps):
             rep = reps[mid]
             key = structure_key(rep.entry)

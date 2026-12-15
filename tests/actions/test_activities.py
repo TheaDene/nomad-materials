@@ -5,7 +5,8 @@ plain functions: fake NOMAD client (nomad_fakes), fake MBTR, fake uploads.
     the run's upload, and links across chunks;
   * every activity run twice gives the same files (idempotent);
   * an interrupted run, resumed, gives the same result as an uninterrupted
-    one;
+    one, also after a crash in the middle of a chunk (the MBTRs saved before
+    it are reused);
   * resume refuses another user or another configuration;
   * the upload is created once, also after a crash between choosing its id
     and creating it; processing is started once, and a group is sent to
@@ -317,6 +318,47 @@ def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after)
     assert resumed_out.model_dump(exclude={'failures_file'}) == whole.model_dump(
         exclude={'failures_file'}
     )
+    got, want = archives(tmp_path / 'b'), archives(tmp_path / 'a')
+    assert got == want, diff_paths(got, want)[:10]
+
+
+def test_a_crash_mid_chunk_keeps_the_mbtrs_saved_so_far(env, tmp_path, monkeypatch):
+    """The worker dies while computing a chunk (Q and R): after Q's MBTR was
+    saved (MBTR_FLUSH_EVERY materials at a time; 1 here), before R's. The
+    retried chunk reuses Q's MBTR, computes only R's, and the run ends with
+    the same entries as an uninterrupted one."""
+    from nomad_materials.data_processing.materials_db import pipeline
+    from nomad_materials.data_processing.materials_db.store import ShardWriter
+
+    env(tmp_path / 'a', chunk_size=2)
+    whole = run_all(tmp_path / 'a')
+
+    env(tmp_path / 'b', chunk_size=2)
+    monkeypatch.setattr(pipeline, 'MBTR_FLUSH_EVERY', 1)
+    real = ShardWriter.add_row
+
+    def killed_at_r(self, material_id, *args, **kw):
+        if material_id == 'R':
+            raise RuntimeError('worker killed')
+        return real(self, material_id, *args, **kw)
+
+    monkeypatch.setattr(ShardWriter, 'add_row', killed_at_r)
+    out = start()
+    assert out.n_chunks == 1
+    A.fetch_chunk(FetchChunkInput(run_id=RUN, chunk_index=0))
+    with pytest.raises(RuntimeError, match='worker killed'):
+        A.compute_chunk(ComputeChunkInput(run_id=RUN, chunk_index=0))
+    run = run_dir(tmp_path / 'b')
+    assert not run.compute_done(0).exists()
+
+    monkeypatch.setattr(ShardWriter, 'add_row', real)     # Temporal's retry
+    A.compute_chunk(ComputeChunkInput(run_id=RUN, chunk_index=0))
+    timing = json.loads((run.path / 'timing' / 'compute_chunk-0.json').read_text())
+    assert [x['material_id'] for x in timing['items']['mbtr']] == ['R']
+
+    result = rest(1)
+    assert result.model_dump(exclude={'failures_file'}) == whole.model_dump(
+        exclude={'failures_file'})
     got, want = archives(tmp_path / 'b'), archives(tmp_path / 'a')
     assert got == want, diff_paths(got, want)[:10]
 
