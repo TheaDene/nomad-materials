@@ -504,12 +504,15 @@ def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,
             record = records.get(mid)
             if record is None:
                 continue
-            row = record_row(record, nbs.get(mid), info)
-            meta = dict(knn_meta)
-            if nbs.get(mid, {}).get("built"):
-                meta["built"] = nbs[mid]["built"]
-            builder.build_entry(archive, record, _struct(record, row), meta)
-            add_graph_stats(archive.data, stats.get(mid))
+            with timer.item("write_entries", material_id=mid,
+                            warmup=not built,
+                            n_entries_sampled=record.get("n_entries_sampled")):
+                row = record_row(record, nbs.get(mid), info)
+                meta = dict(knn_meta)
+                if nbs.get(mid, {}).get("built"):
+                    meta["built"] = nbs[mid]["built"]
+                builder.build_entry(archive, record, _struct(record, row), meta)
+                add_graph_stats(archive.data, stats.get(mid))
             built[mid] = archive
         nearest = {m: a.data.knn_nearest_material_id for m, a in built.items()
                    if a.data.knn_nearest_material_id}

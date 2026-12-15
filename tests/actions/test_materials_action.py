@@ -17,7 +17,7 @@ ENTRY_POINT = "nomad_materials.actions.materials:materials_action"
 # ACTION_PLAN.md step 5; snake_case verb_noun, input model <CamelCase>Input
 PLANNED_ACTIVITIES = [
     "prepare_run", "fetch_chunk", "compute_chunk", "compute_neighbors",
-    "create_upload", "build_entries_chunk", "start_processing",
+    "compute_graph_stats", "create_upload", "build_entries_chunk", "start_processing",
     "get_processing_status", "finalize_run",
 ]
 
@@ -54,7 +54,7 @@ def test_entry_point_loads_an_action_on_the_cpu_queue(entry_point):
     assert action.task_queue == TaskQueue.CPU == entry_point.task_queue
     assert action.workflow is MaterialsWorkflow
     from nomad_materials.actions.materials.activities import ACTIVITIES
-    assert action.activities == ACTIVITIES and len(ACTIVITIES) == 9
+    assert action.activities == ACTIVITIES and len(ACTIVITIES) == 10
 
 
 def test_workflow_runs_in_the_temporal_sandbox():

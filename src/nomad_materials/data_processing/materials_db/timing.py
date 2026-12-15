@@ -92,6 +92,11 @@ class PipelineTimer:
         """An item measured elsewhere (or apportioned, see pipeline.py)."""
         self.items[stage].append(dict(fields, duration_s=duration_s))
 
+    def item_records(self) -> dict[str, list[dict]]:
+        """Every item measurement, by stage (e.g. one per material): what the
+        summary's statistics are computed from, for storing next to it."""
+        return {stage: _round(list(recs)) for stage, recs in self.items.items()}
+
     def count_warning(self, kind: str):
         """Warnings stay individual log lines; the summary counts them by type."""
         self.warnings[kind] += 1

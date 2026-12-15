@@ -642,6 +642,42 @@ def init_compute_worker(make_calc, species):
     _WORKER_CALC = make_calc(species)
 
 
+def _entry_structures(task: dict, out: dict) -> list[dict]:
+    """The structure of every fetched entry of the material (archive cell,
+    cached MatID result, else MatID now), with the bookkeeping in ``out``;
+    times the whole step (seconds.structures) and each MatID call
+    (matid_entry_s, summed in seconds.matid)."""
+    m, method = task["material_id"], task["method"]
+    entries = []
+    t_structures = time.perf_counter()
+    for e in task["entry_ids"]:
+        f = task["fetched"].get(e)
+        if f is None:
+            continue
+        if f.get("archive_structure") or not f.get("original_atoms"):
+            entry, reason = resolve_structure(f, method)
+        elif e in task["matid_cached"]:
+            entry, reason = task["matid_cached"][e]
+        else:
+            t = time.perf_counter()
+            entry, reason = resolve_structure(f, method)
+            out["matid_entry_s"].append(time.perf_counter() - t)
+            out["n_matid"] += 1
+            out["matid_lines"].append({"entry_id": e, "matid_method": method,
+                                       "entry": entry, "reason": reason})
+        if entry is None:
+            out["no_structure"][e] = reason
+            continue
+        out["cells"][cell_source(entry)] += 1
+        out["used"].append(e)
+        entries.append(dict(entry, material_id=m,
+                            archive_material_id=entry.get("material_id")))
+    out["seconds"]["structures"] = time.perf_counter() - t_structures
+    if out["matid_entry_s"]:
+        out["seconds"]["matid"] = sum(out["matid_entry_s"])
+    return entries
+
+
 def compute_material(task: dict, calc=None) -> dict:
     """One changed material from its fetched entries to its record and MBTR
     row: the structure of every entry (archive, else MatID; cached MatID
@@ -656,33 +692,13 @@ def compute_material(task: dict, calc=None) -> dict:
     from .records import make_record, representative_from_record
 
     calc = calc if calc is not None else _WORKER_CALC
-    m, method = task["material_id"], task["method"]
+    m = task["material_id"]
     settings = MaterialsSettings.from_dict(task["settings"])
     out = {"material_id": m, "matid_lines": [], "n_matid": 0, "no_structure": {},
            "cells": {"nomad": 0, "matid": 0}, "used": [], "record": None,
            "failure": None, "selection": None, "rep_cell": None, "mbtr": None,
-           "seconds": {}, "warnings": []}
-    entries = []
-    for e in task["entry_ids"]:
-        f = task["fetched"].get(e)
-        if f is None:
-            continue
-        if f.get("archive_structure") or not f.get("original_atoms"):
-            entry, reason = resolve_structure(f, method)
-        elif e in task["matid_cached"]:
-            entry, reason = task["matid_cached"][e]
-        else:
-            entry, reason = resolve_structure(f, method)
-            out["n_matid"] += 1
-            out["matid_lines"].append({"entry_id": e, "matid_method": method,
-                                       "entry": entry, "reason": reason})
-        if entry is None:
-            out["no_structure"][e] = reason
-            continue
-        out["cells"][cell_source(entry)] += 1
-        out["used"].append(e)
-        entries.append(dict(entry, material_id=m,
-                            archive_material_id=entry.get("material_id")))
+           "seconds": {}, "matid_entry_s": [], "warnings": []}
+    entries = _entry_structures(task, out)
     if not entries:
         return out
     t = time.perf_counter()
@@ -910,12 +926,21 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
         used[m] = r["used"]
         for w in r["warnings"]:
             warn(w)
+        extra = {
+            "representative": {"n_structures": len(r["used"])},
+            "structures": {"n_entries_sampled": len(todo.get(m, ())),
+                           "n_entries_fetched": sum(e in fetched_entries
+                                                    for e in todo.get(m, ())),
+                           "n_entries_used": len(r["used"]),
+                           "n_matid": r["n_matid"]},
+            "matid": {"n_matid": r["n_matid"],
+                      "entry_s": r.get("matid_entry_s", [])},
+        }
         for stage, s in r["seconds"].items():
             seconds[stage] += s
             if stage != "mbtr":
                 timer.record(stage, s, material_id=m, warmup=i == 0,
-                             **({"n_structures": len(r["used"])}
-                                if stage == "representative" else {}))
+                             **extra.get(stage, {}))
         if r["selection"]:
             sel[r["selection"]["selection"]] += 1
             sel["ties_broken"] += r["selection"]["ties_broken"]
@@ -980,7 +1005,9 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,
         root.records.put_many((new_records[m] for m in sorted(new_records)),
                               generation=new_generation(), tag=new_tag())
         t.update(n_written=len(new_records), n_n_entries_updated=n_updated,
-                 symmetry_cpu_s=round(seconds["symmetry"], 3))
+                 symmetry_cpu_s=round(seconds["symmetry"], 3),
+                 structures_cpu_s=round(seconds["structures"], 3),
+                 matid_cpu_s=round(seconds["matid"], 3))
 
     all_records = {**{m: stored[m] for m in set(stored) & unchanged}, **new_records}
     no_usable = sorted(set(ids) - set(all_records))

@@ -36,6 +36,16 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
                     'directory every CPU worker can reach. Unset: '
                     '<action artifacts dir>/materials/stores.',
     )
+    graph_stats: bool = Field(
+        True,
+        description='Graph statistics of the nearest-neighbor graph (in-degree, '
+                    'mutual neighbors, uniqueness, the "Position in the Database" '
+                    'figure). They need the neighbor lists of ALL materials in '
+                    'the stores from one build, so every run then recomputes '
+                    'every list (cost grows with the whole store, not the run). '
+                    'False: only the lists of the run\'s materials are computed '
+                    'and these quantities stay empty.',
+    )
     # --- how a run is cut up and scheduled --------------------------------- #
     chunk_size: int = Field(
         500, ge=1,

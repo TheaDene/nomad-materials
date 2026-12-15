@@ -25,6 +25,7 @@ from nomad_materials.actions.materials import activities as A  # noqa: E402
 from nomad_materials.actions.materials.models import (  # noqa: E402
     BuildEntriesChunkInput,
     ComputeChunkInput,
+    ComputeGraphStatsInput,
     ComputeNeighborsInput,
     CreateUploadInput,
     FetchChunkInput,
@@ -64,6 +65,7 @@ def materials_phase(n_chunks, first=0):
 
 def rest(n_chunks):
     A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
+    A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
     A.create_upload(CreateUploadInput(run_id=RUN))
     for i in range(n_chunks):
         A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=i))
@@ -156,6 +158,67 @@ def test_a_whole_run(env, tmp_path):
     assert rd.all_failures.exists()
 
 
+def test_entries_carry_current_graph_stats(env, tmp_path):
+    """With the option graph_stats (default): every list is rebuilt, the
+    statistics come from that build, and the entries' figure is current."""
+    from types import SimpleNamespace
+
+    from nomad_materials.data_processing.materials_db.position_figure import (
+        is_current,
+    )
+
+    env(tmp_path)
+    run_all(tmp_path)
+    rd = run_dir(tmp_path)
+    assert json.loads(rd.neighbors_done.read_text())['full']
+    stats = json.loads(rd.graph_stats_done.read_text())
+    assert stats['n_materials'] == len(IDS) and stats['built']
+    for f in sorted(rd.archives_dir.glob('*/*.archive.json')):
+        data = json.loads(f.read_text())['data']
+        assert data['knn_graph_built'] == data['knn_built'] == stats['built']
+        assert data['knn_in_degree'] == 1  # two materials: each lists the other
+        assert data['knn_uniqueness'] and data['knn_has_mutual']
+        fields = ('knn_graph_built', 'knn_built', 'knn_mean_similarity')
+        assert is_current(SimpleNamespace(**{k: data.get(k) for k in fields}))
+
+
+def test_without_graph_stats_only_the_runs_lists_are_computed(env, tmp_path):
+    env(tmp_path, graph_stats=False)
+    run_all(tmp_path)
+    rd = run_dir(tmp_path)
+    assert not json.loads(rd.neighbors_done.read_text())['full']
+    assert json.loads(rd.graph_stats_done.read_text())['skipped']
+    for f in sorted(rd.archives_dir.glob('*/*.archive.json')):
+        data = json.loads(f.read_text())['data']
+        assert data['knn_built'] and 'knn_graph_built' not in data
+
+
+def test_timing_files_keep_the_per_material_times(env, tmp_path):
+    env(tmp_path)
+    run_all(tmp_path)
+    timing = run_dir(tmp_path).path / 'timing'
+
+    def items(name):
+        return json.loads((timing / f'{name}.json').read_text())['items']
+
+    def ids(recs):
+        return [r['material_id'] for r in recs]
+
+    q, r = items('compute_chunk-0'), items('compute_chunk-1')
+    for stage in ('query', 'structures', 'representative', 'symmetry', 'mbtr'):
+        assert ids(q[stage]) == ['Q'] and ids(r[stage]) == ['R'], stage
+        assert all(x['duration_s'] >= 0 for x in q[stage] + r[stage])
+    # Q has NOMAD's conventional cell, R needs MatID: timed per entry
+    assert 'matid' not in q
+    (m,) = r['matid']
+    assert m['n_matid'] >= 1 and len(m['entry_s']) == m['n_matid']
+    assert m['duration_s'] == pytest.approx(sum(m['entry_s']), abs=1e-5)
+    assert r['structures'][0]['n_matid'] == m['n_matid']
+    assert r['structures'][0]['n_entries_fetched'] >= 1
+    assert ids(items('build_entries_chunk-0')['write_entries']) == ['Q']
+    assert ids(items('build_entries_chunk-1')['write_entries']) == ['R']
+
+
 def test_every_activity_twice_gives_the_same_files(env, tmp_path):
     env(tmp_path)
     out = start()
@@ -172,6 +235,7 @@ def test_every_activity_twice_gives_the_same_files(env, tmp_path):
             assert tree(tmp_path) == before
     for act, inp in (
         (A.compute_neighbors, ComputeNeighborsInput(run_id=RUN)),
+        (A.compute_graph_stats, ComputeGraphStatsInput(run_id=RUN)),
         (A.create_upload, CreateUploadInput(run_id=RUN)),
     ):
         act(inp)
@@ -191,7 +255,10 @@ def test_every_activity_twice_gives_the_same_files(env, tmp_path):
 
 @pytest.mark.parametrize(
     'stop_after',
-    ['prepare', 'fetch 0', 'compute 0', 'fetch 1', 'neighbors', 'upload', 'entries 0'],
+    [
+        'prepare', 'fetch 0', 'compute 0', 'fetch 1', 'neighbors', 'graph stats',
+        'upload', 'entries 0',
+    ],
 )
 def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after):
     env(tmp_path / 'a')
@@ -212,6 +279,10 @@ def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after)
             lambda: A.compute_chunk(ComputeChunkInput(run_id=RUN, chunk_index=1)),
         ),
         ('neighbors', lambda: A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))),
+        (
+            'graph stats',
+            lambda: A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN)),
+        ),
         ('upload', lambda: A.create_upload(CreateUploadInput(run_id=RUN))),
         (
             'entries 0',
@@ -252,6 +323,8 @@ def test_resume_position(env, tmp_path):
     materials_phase(2, 1)
     assert rd.position() == ('neighbors', 0)
     A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
+    assert rd.position() == ('graph_stats', 0)
+    A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
     A.create_upload(CreateUploadInput(run_id=RUN))
     assert rd.position() == ('entries', 0)
 
@@ -358,6 +431,7 @@ def test_activities_are_registered_with_their_input_models():
             'fetch_chunk',
             'compute_chunk',
             'compute_neighbors',
+            'compute_graph_stats',
             'create_upload',
             'build_entries_chunk',
             'start_processing',

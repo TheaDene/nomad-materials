@@ -1,0 +1,38 @@
+Materials Action on the local Oasis: run 08fd2c3a-a2f3-48d1-a80b-9d64f082f592
+==============================================================================
+source oasis, max_per_material 2000, chunk_size 100, compute_processes 4
+89 materials, 1,695 entries used (19.0 per material), 0 needed MatID; 0 failures
+
+Wall time per activity:
+  build_entries_chunk        1.8 s
+  compute_chunk             12.4 s
+  compute_neighbors          44 ms
+  fetch_chunk               13.7 s
+  prepare_run                 6 ms
+  NOMAD processing          60.0 s
+  sum                       88.0 s
+
+Per material (s): total / median / p95 / max / slowest material_ids
+  fetch (apportioned)     13.44 / 0.1218 / 0.3792 / 0.708 / FBQem1_ZYyf5xdaK94IGkwJKhPnl, fDXDenIlybh_HEEPwFEm5D5r3Fm1, XFNUwwqucaAdoH1ziSpOWV-E24Dc
+  representative           0.45 / 0.0023 / 0.0032 / 0.084 / 0XzSBCM7PwuFGewJRtyfD2reX3qk, 0XHosULG98HKZPQsLu0MO20t4Nwd, 1AC8BPEK1NtBvpAF72-xHK-3frGk
+  symmetry                 7.27 / 0.0092 / 0.2097 / 1.669 / 0XzSBCM7PwuFGewJRtyfD2reX3qk, HtwlFTO-Dmjq1Ra-CbMIXJf1gwcl, EoqPzdScgZ77cYWRDS6uU2DtOr7f
+  MBTR                    22.78 / 0.2265 / 0.5083 / 0.916 / Ywj5ALN4AORZ-rLkbfenOvOkgnUX, 73gVaQ7Gp7hcJLMurXuu6eCSkGvF, Fv8wQ8vMjz78Q7IY2t_beekbsTl-
+  write MaterialsEntry     1.07 / 0.0069 / 0.0309 / 0.043 / 0XHosULG98HKZPQsLu0MO20t4Nwd, WN2sqQ2dzxfAl7QBJD5xTnRjVRRc, 0vYQNOzt6GGIrosO429jrvPZenee
+
+Per-unit cost, one worker: Oasis run vs. reference run (ad72b841)
+  fetch                              per entry        8 ms  vs     2 ms   3.81x
+  MatID (+ worker overhead in ref.)  per entry           -  vs    19 ms       
+  representative                     per material     5 ms  vs     8 ms   0.64x
+  symmetry                           per material    82 ms  vs    28 ms   2.96x
+  MBTR                               per material   256 ms  vs   457 ms   0.56x
+  worker overhead                    per material   215 ms  vs        -       
+  build MaterialsEntry               per material    20 ms  vs    17 ms   1.22x
+  NOMAD processing                   per material   674 ms  vs   391 ms   1.72x
+
+Notes
+  fetch: 8 ms/entry here reads Elasticsearch + upload files of the Oasis (RequiredReader, as admin user); the reference read the local copy.
+  MatID: not needed by any entry here, so its per-entry cost is not measured in this run;
+    the reference figure (19 ms/entry) also contains worker
+    overhead, which here is 19.1 process-seconds in total (215 ms per material).
+  89 materials is a small sample: per-chunk fixed costs (worker start-up, MBTR setup)
+  weigh more than in the 100-per-chunk reference run.

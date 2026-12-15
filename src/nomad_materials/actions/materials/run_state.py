@@ -12,6 +12,8 @@ Plain Python (no Temporal), so it can be tested on its own.
       fetch/<i>/fetch.json     fetch result (= chunk i fetched)
       compute/<i>.json         compute report summary (= chunk i computed)
       neighbors.json           neighbor report (= neighbors computed)
+      graph_stats.json         graph statistics summary, or skipped
+                               (= graph statistics computed)
       upload.json              {"upload_id", "created"}: the upload id is
                                chosen and written BEFORE the upload exists
       archives/chunk-<i>/      <material_id>.archive.json, the upload's files
@@ -19,7 +21,7 @@ Plain Python (no Temporal), so it can be tested on its own.
       processing.json          upload processing started / finished
       failures/<stage>-<i>.jsonl   per activity; finalize_run merges them
       failures.jsonl           all failures of the run
-      timing/<activity>.json   timing summary per activity call
+      timing/<activity>.json   timing summary + per-item times per activity call
       result.json              the run's result (= finished)
 
 Every file is written to ``.<name>.tmp`` and renamed, so a file that exists
@@ -38,7 +40,7 @@ from pathlib import Path
 # retries are not (a resumed run may use other values).
 RESULT_OPTIONS = ("symmetry_engine", "knn_descriptor", "max_neighbors",
                   "store_knn_config", "entry_url", "source", "api", "data_dir",
-                  "cache_dir", "k", "species", "chunk_size")
+                  "cache_dir", "k", "species", "chunk_size", "graph_stats")
 ARCHIVES_PREFIX = "chunk-"
 
 
@@ -115,6 +117,10 @@ class RunDir:
     @property
     def neighbors_done(self) -> Path:
         return self.path / "neighbors.json"
+
+    @property
+    def graph_stats_done(self) -> Path:
+        return self.path / "graph_stats.json"
 
     @property
     def stale_file(self) -> Path:
@@ -194,6 +200,8 @@ class RunDir:
         if processing.get("started"):
             return "processing", 0
         if self.neighbors_done.exists():
+            if not self.graph_stats_done.exists():
+                return "graph_stats", 0
             todo = [i for i in range(n) if not self.entries_done(i).exists()]
             return ("entries", todo[0]) if todo else ("processing", 0)
         todo = [i for i in range(n) if not self.compute_done(i).exists()]

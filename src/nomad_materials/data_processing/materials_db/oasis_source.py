@@ -16,8 +16,9 @@ NOMAD processing (parser, Action worker) it is set up already; elsewhere
 
 Visibility: ``owner=None`` (default) sees every entry of the installation,
 published or not, which is what a local Oasis and a server-side Action
-want. Any owner of the API ('public', 'visible', 'user', ...) can be given
-instead, with ``user_id`` where the owner needs one.
+want; the archives are then read as NOMAD's admin user. Any owner of the
+API ('public', 'visible', 'user', ...) can be given instead, with
+``user_id`` where the owner needs one.
 
 The materials' own entries are never part of the index: neither those of
 the materials parser (EXCLUDED_PARSERS) nor any MaterialsEntry, whoever
@@ -159,8 +160,21 @@ class NomadInternalSource:
 
         key = json.dumps(required, sort_keys=True)
         if key not in self._readers:
-            self._readers[key] = RequiredReader(required, user=None)
+            self._readers[key] = RequiredReader(required, user=self._reader_user())
         return self._readers[key]
+
+    def _reader_user(self):
+        """The user RequiredReader reads as. It checks upload access when it
+        resolves an archive's m_def, and refuses an unpublished upload to no
+        user (401). With owner=None every entry is visible (module docstring),
+        so the reader reads as NOMAD's admin user, who may view every upload;
+        with an owner it reads as ``user_id`` (or no user)."""
+        from nomad.config import config
+        from nomad.datamodel import User
+
+        if self.owner is None:
+            return User(user_id=config.services.admin_user_id)
+        return User(user_id=self.user_id) if self.user_id else None
 
     def fetch_archives(self, entry_ids: Iterable[str], *, required: dict | None = None,
                        label: str | None = None, **_) -> list[dict]:

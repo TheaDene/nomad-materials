@@ -47,7 +47,8 @@ def parse_material_ids_text(text: str) -> list[str]:
 
 # Phases of a run, in order. Only 'materials' (fetch + compute) and 'entries'
 # loop over chunks and can continue as new in the middle.
-Phase = Literal['materials', 'neighbors', 'entries', 'processing', 'finalize']
+Phase = Literal['materials', 'neighbors', 'graph_stats', 'entries', 'processing',
+                'finalize']
 
 
 # --------------------------------------------------------------------------- #
@@ -187,6 +188,10 @@ class ComputeChunkInput(ChunkInput):
 
 
 class ComputeNeighborsInput(RunInput):
+    pass
+
+
+class ComputeGraphStatsInput(RunInput):
     pass
 
 

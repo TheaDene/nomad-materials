@@ -63,7 +63,7 @@ def nomad(monkeypatch, tmp_path):
     monkeypatch.setattr(nomad.infrastructure, "elastic_client", object())
     monkeypatch.setattr(nomad.infrastructure, "mongo_client", object())
     monkeypatch.setattr(config.fs, "working_directory", str(tmp_path))
-    calls = SimpleNamespace(searches=[], read_cwd=[], closed=[])
+    calls = SimpleNamespace(searches=[], read_cwd=[], closed=[], reader_users=[])
 
     def search(owner, user_id, query, pagination, required):
         q = query                           # the API query model: a dict
@@ -117,6 +117,7 @@ def nomad(monkeypatch, tmp_path):
     class Reader:
         def __init__(self, required, user=None):
             self.required = required
+            calls.reader_users.append(user)
 
         def read(self, archive, eid, uid):
             return prune(archive, self.required)
@@ -157,6 +158,24 @@ def test_archives_come_back_pruned_in_order_without_missing_ones(nomad, tmp_path
     assert set(nomad.read_cwd) == {str(tmp_path)}
     assert os.getcwd() == cwd
     assert sorted(nomad.closed) == ["u1", "u2", "u3"]
+
+
+@pytest.mark.parametrize(("owner", "user_id", "expected"), [
+    (None, None, "admin"), ("user", "u1", "u1"), ("public", None, None)])
+def test_archives_are_read_as_a_user_with_access(nomad, owner, user_id, expected):
+    """RequiredReader checks upload access while it resolves m_def: with no
+    user it refuses every unpublished upload (HTTP 401), so owner=None, which
+    sees every entry, reads as the admin user."""
+    from nomad.config import config
+
+    NomadInternalSource(owner=owner, user_id=user_id).fetch_archives(["e1"])
+    (user,) = nomad.reader_users
+    if expected is None:
+        assert user is None
+    elif expected == "admin":
+        assert user.user_id == config.services.admin_user_id and user.is_admin
+    else:
+        assert user.user_id == expected and not user.is_admin
 
 
 def test_one_archive_read_per_entry_includes_the_last_system(nomad):

@@ -34,6 +34,7 @@ from nomad_materials.actions.materials.models import (
     BuildEntriesChunkInput,
     ChunkOutput,
     ComputeChunkInput,
+    ComputeGraphStatsInput,
     ComputeNeighborsInput,
     CreateUploadInput,
     CreateUploadOutput,
@@ -182,7 +183,9 @@ def _timed(run: RunDir, name: str, i, timer, t0: float):
     try:
         write_json(run.timing_file(name, i), {
             "seconds": round(time.perf_counter() - t0, 3),
-            "summary": timer.summary_fields()})
+            "summary": timer.summary_fields(),
+            # per-item times (per material, per structure), stage -> list
+            "items": timer.item_records()})
     except Exception:  # noqa: BLE001  (timing must never fail an activity)
         pass
 
@@ -323,8 +326,10 @@ def compute_chunk(data: ComputeChunkInput, ep) -> ChunkOutput:
 
 
 def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
-    """Step 2: neighbor lists of the run's materials (and of those the
-    pruning invalidated), against all materials in the shared stores."""
+    """Step 2: neighbor lists against all materials in the shared stores.
+    With the option graph_stats: the lists of ALL materials, one build (what
+    compute_graph_stats needs); else those of the run's materials and of
+    those the pruning invalidated."""
     from nomad_materials.data_processing.materials_db import runner
     from nomad_materials.data_processing.materials_db.neighbours import (
         compute_neighbours,
@@ -347,19 +352,59 @@ def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
                              f"descriptors: {sorted(hashes)}")
     settings = _run_options(ep).settings(run.config()["run"])
     root = _stores(ep)
-    query = runner.lists_to_compute(
-        root, settings, {"with_mbtr": with_mbtr,
-                         "descriptor_hash": next(iter(hashes), None)},
-        read_json(run.stale_file, []), log.info, timer)
     n_pool = None
-    if query:
-        nb = compute_neighbours(root, settings, query_ids=query, make_calc=_make_calc(),
+    if ep.graph_stats:
+        nb = compute_neighbours(root, settings, query_ids=None, make_calc=_make_calc(),
                                 log=log.info, timer=timer)
-        n_pool = nb["n_pool"]
-    write_json(run.neighbors_done, {"n_lists": len(query), "n_pool": n_pool,
-                                    "n_with_mbtr": len(with_mbtr)})
+        n_lists, n_pool = nb["n_query"], nb["n_pool"]
+    else:
+        query = runner.lists_to_compute(
+            root, settings, {"with_mbtr": with_mbtr,
+                             "descriptor_hash": next(iter(hashes), None)},
+            read_json(run.stale_file, []), log.info, timer)
+        n_lists = len(query)
+        if query:
+            nb = compute_neighbours(root, settings, query_ids=query,
+                                    make_calc=_make_calc(), log=log.info, timer=timer)
+            n_pool = nb["n_pool"]
+    write_json(run.neighbors_done, {"n_lists": n_lists, "n_pool": n_pool,
+                                    "n_with_mbtr": len(with_mbtr),
+                                    "full": bool(ep.graph_stats)})
     _timed(run, "compute_neighbors", None, timer, t0)
-    return ChunkOutput(n_materials=len(query))
+    return ChunkOutput(n_materials=n_lists)
+
+
+def compute_graph_stats(data: ComputeGraphStatsInput, ep) -> ChunkOutput:
+    """Step 2b: in-degree, mutual neighbors, uniqueness and the position of
+    every material in the shared stores (graph_stats.py), from the full
+    neighbor build of compute_neighbors; build_entries copies them into the
+    entries. Without the option graph_stats: nothing (marked skipped)."""
+    from nomad_materials.data_processing.materials_db.graph_stats import (
+        compute_graph_stats as graph_stats_of,
+    )
+
+    run, log, timer, t0 = _context(data.run_id, ep)
+    if run.graph_stats_done.exists():
+        done = read_json(run.graph_stats_done)
+        return ChunkOutput(n_materials=done.get("n_materials", 0), skipped=True)
+    nb = read_json(run.neighbors_done)
+    if nb is None:
+        raise RuntimeError(f"run {run.run_id} has no neighbor lists yet")
+    if not ep.graph_stats or not nb.get("full") or not nb.get("n_pool"):
+        # option off, or an empty store (nothing to compute from)
+        write_json(run.graph_stats_done, {"skipped": True, "n_materials": 0})
+        return ChunkOutput(skipped=True)
+    settings = _run_options(ep).settings(run.config()["run"])
+    # GraphStatsError (another run rebuilt some lists in between) is
+    # retryable: by the next attempt that run's build is complete
+    summary = graph_stats_of(_stores(ep), settings, make_calc=_make_calc(),
+                             log=log.info, timer=timer)
+    write_json(run.graph_stats_done, {
+        k: summary[k] for k in ("n_materials", "n_unique", "n_typical",
+                                "n_representative", "n_with_mutual", "built", "k",
+                                "descriptor_hash", "computed")})
+    _timed(run, "compute_graph_stats", None, timer, t0)
+    return ChunkOutput(n_materials=summary["n_materials"])
 
 
 def create_upload(data: CreateUploadInput, ep) -> CreateUploadOutput:
@@ -584,7 +629,7 @@ def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
 
 # the plain functions, then the Temporal activities made from them
 for _fn in (prepare_run, fetch_chunk, compute_chunk, compute_neighbors,
-            create_upload, build_entries_chunk, start_processing,
+            compute_graph_stats, create_upload, build_entries_chunk, start_processing,
             get_processing_status, finalize_run):
     _act = _defn(_fn)
     _act._impl = _fn          # the plain function (data, ep)
@@ -592,5 +637,5 @@ for _fn in (prepare_run, fetch_chunk, compute_chunk, compute_neighbors,
 
 # the activities registered on the CPU worker
 ACTIVITIES: list = [prepare_run, fetch_chunk, compute_chunk, compute_neighbors,
-                    create_upload, build_entries_chunk, start_processing,
-                    get_processing_status, finalize_run]
+                    compute_graph_stats, create_upload, build_entries_chunk,
+                    start_processing, get_processing_status, finalize_run]

@@ -6,7 +6,9 @@ imports nothing heavy; all I/O and computation happens in activities.py.
     materials   fetch_chunk          one chunk at a time (shared disk)
                 compute_chunk        up to max_parallel chunks at once, the
                                      next fetch overlapping with them
-    neighbors   compute_neighbors
+    neighbors   compute_neighbors    with the option graph_stats: of ALL
+                                     materials in the stores
+    graph_stats compute_graph_stats  (skipped without the option)
     entries     create_upload        once (also records the entry ids)
                 build_entries_chunk  up to max_parallel chunks at once
     processing  start_processing     then get_processing_status every
@@ -30,6 +32,7 @@ with workflow.unsafe.imports_passed_through():
     from nomad_materials.actions.materials.models import (
         BuildEntriesChunkInput,
         ComputeChunkInput,
+        ComputeGraphStatsInput,
         ComputeNeighborsInput,
         CreateUploadInput,
         FetchChunkInput,
@@ -107,6 +110,13 @@ class MaterialsWorkflow:
             await workflow.execute_activity(
                 act.compute_neighbors,
                 ComputeNeighborsInput(run_id=run_id),
+                **activity_options(s),
+            )
+            phase, next_chunk = 'graph_stats', 0
+        if phase == 'graph_stats':
+            await workflow.execute_activity(
+                act.compute_graph_stats,
+                ComputeGraphStatsInput(run_id=run_id),
                 **activity_options(s),
             )
             phase, next_chunk = 'entries', 0
