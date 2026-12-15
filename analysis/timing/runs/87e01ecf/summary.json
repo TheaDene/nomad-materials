@@ -1,0 +1,64 @@
+{
+ "run_id": "87e01ecf-b172-4aa1-9924-ed4716d73056",
+ "n_materials": 1000,
+ "n_computed": 1000,
+ "options": {
+  "chunk_size": 100,
+  "compute_processes": 4,
+  "max_parallel": 1,
+  "upload_groups": 4,
+  "upload_collection": "si1k",
+  "max_parallel_uploads": 4,
+  "cache_dir": "/home/tdenell/old-laptop-home/NOMAD/nomad-FAIR/.volumes/fs/actions/artifacts/materials/stores-si1k"
+ },
+ "activity_seconds": {
+  "build_entries_chunk": 16.34,
+  "compute_chunk": 211.766,
+  "compute_graph_stats": 0.027,
+  "compute_neighbors": 0.3,
+  "fetch_chunk": 66.379,
+  "prepare_run": 0.09
+ },
+ "nomad_wall_s": 280.73,
+ "groups": {
+  "0": {
+   "n_sent": 259,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 242.14
+  },
+  "1": {
+   "n_sent": 253,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 275.69
+  },
+  "2": {
+   "n_sent": 236,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 271.73
+  },
+  "3": {
+   "n_sent": 252,
+   "n_unchanged": 0,
+   "n_deleted": 0,
+   "seconds": 242.01
+  }
+ },
+ "per_entry_median_ms": {
+  "MetainfoNormalizer": 3.0,
+  "ResultsNormalizer": 0.3,
+  "entry metadata indexed": 22.8,
+  "entry metadata saved": 12.4,
+  "parser executed": 5.7,
+  "timestamp_to_done": 93.0
+ },
+ "archive_bytes_median": 106633,
+ "search_quantities_median": 88,
+ "search_quantities_bytes_median": 58744,
+ "files_per_entry_max": 1,
+ "entries_with_warnings": 0,
+ "n_entries_of_this_run": 1000,
+ "n_entries_reprocessed_later": 0
+}

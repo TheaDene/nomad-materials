@@ -1,0 +1,11 @@
+Run 87e01ecf-b172-4aa1-9924-ed4716d73056: 1000 materials, 1000 computed anew
+options: {'chunk_size': 100, 'compute_processes': 4, 'max_parallel': 1, 'upload_groups': 4, 'upload_collection': 'si1k', 'max_parallel_uploads': 4, 'cache_dir': '/home/tdenell/old-laptop-home/NOMAD/nomad-FAIR/.volumes/fs/actions/artifacts/materials/stores-si1k'}
+activity seconds: build_entries_chunk 16.34, compute_chunk 211.766, compute_graph_stats 0.027, compute_neighbors 0.3, fetch_chunk 66.379, prepare_run 0.09
+NOMAD processing, wall time over all groups: 280.73 s
+  group 0: 259 sent, 0 unchanged, 0 deleted, 242.14 s
+  group 1: 253 sent, 0 unchanged, 0 deleted, 275.69 s
+  group 2: 236 sent, 0 unchanged, 0 deleted, 271.73 s
+  group 3: 252 sent, 0 unchanged, 0 deleted, 242.01 s
+entries still as processed by this run: 1000 (processed again later: 0; per-entry values only from the former)
+NOMAD per entry, median ms: MetainfoNormalizer 3.0, ResultsNormalizer 0.3, entry metadata indexed 22.8, entry metadata saved 12.4, parser executed 5.7, timestamp_to_done 93.0
+archive 106633 bytes, 88 search quantities (58744 bytes), files per entry <= 1, entries with warnings 0

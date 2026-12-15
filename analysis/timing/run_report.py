@@ -116,6 +116,8 @@ def nomad_entries(upload_ids: list[str]) -> dict:
                 upload_id=uid, mainfile=e['mainfile'],
                 complete_epoch=e['complete_time'].replace(
                     tzinfo=timezone.utc).timestamp(),
+                start_epoch=e['last_processing_time'].replace(
+                    tzinfo=timezone.utc).timestamp(),
                 after_timestamp_s=(e['complete_time'] - e['last_processing_time']).total_seconds(),
                 steps=steps, archive_bytes=len(json.dumps(d)),
                 n_search_quantities=len(meta.get('search_quantities') or []),
@@ -167,10 +169,12 @@ def fig_timeline(r, out: Path, tag: str):
 
 
 def nomad_wall_s(r) -> float:
+    """From the first request to NOMAD's last complete_time; 0 when no
+    group was sent to NOMAD."""
     g = r['groups'].values()
-    start = min(iso(v['requested']) for v in g)
-    end = max(iso(v['nomad_complete_time']) for v in g if v.get('nomad_complete_time'))
-    return end - start
+    starts = [iso(v['requested']) for v in g if v.get('requested')]
+    ends = [iso(v['nomad_complete_time']) for v in g if v.get('nomad_complete_time')]
+    return max(ends) - min(starts) if starts and ends else 0.0
 
 
 def fig_step_totals(r, out: Path, tag: str):
@@ -246,6 +250,43 @@ def fig_nomad_per_entry(entries, out: Path, tag: str):
     plt.close(fig)
 
 
+def fig_nomad_entries_over_time(r, entries, out: Path, tag: str):
+    """When NOMAD processed each entry, per upload group: shows whether the
+    groups ran in parallel or one after another."""
+    groups = r['groups']
+    gid = {v['upload_id']: g for g, v in groups.items()}
+    t0 = min(iso(v['requested']) for v in groups.values() if v.get('requested'))
+    fig, ax = plt.subplots(figsize=(10, 1.2 + 0.75 * len(groups)))
+    for g, v in sorted(groups.items()):
+        spans = [(e['start_epoch'] - t0, e['complete_epoch'] - e['start_epoch'])
+                 for e in entries if gid.get(e['upload_id']) == g]
+        if not spans:
+            continue
+        ax.broken_barh(spans, (g - 0.3, 0.6), facecolors=NOMAD, edgecolor='none')
+        ax.plot(iso(v['requested']) - t0, g, marker='|', ms=16, mew=2, color=TEXT2)
+        if v.get('nomad_complete_time'):
+            done = iso(v['nomad_complete_time']) - t0
+            last = max(a + w for a, w in spans)
+            ax.plot([last, done], [g, g], color=TEXT2, lw=1, ls=':')
+            ax.plot(done, g, marker='|', ms=16, mew=2, color=TEXT)
+            ax.text(done + 2, g, f'upload complete ({done - last:.0f} s after its '
+                    'last entry)', va='center', fontsize=8, color=TEXT2)
+    ax.set_yticks(sorted(groups))
+    ax.set_yticklabels([f'group {g} ({groups[g].get("n_files", 0)} sent)'
+                        for g in sorted(groups)])
+    ax.invert_yaxis()
+    ax.set_xlabel('seconds since the first group was sent to NOMAD')
+    ax.grid(axis='y', visible=False)
+    ax.set_xlim(left=0, right=ax.get_xlim()[1] * 1.3)
+    ax.set_title(f'Run {tag}: when NOMAD processed each entry')
+    footnote(fig, 'Yellow: one entry, from its processing start to done (MongoDB '
+                  'last_processing_time → complete_time). Grey tick: sent; black '
+                  'tick: upload complete.')
+    fig.tight_layout(rect=(0, 0.1, 1, 1))
+    fig.savefig(out / '04_nomad_entries_over_time.png')
+    plt.close(fig)
+
+
 # --------------------------------------------------------------------------- #
 PER_ENTRY_KEYS = ('per_entry_median_ms', 'archive_bytes_median',
                   'search_quantities_median', 'search_quantities_bytes_median',
@@ -311,6 +352,7 @@ def main():
     fig_step_totals(r, out, tag)
     if entries:
         fig_nomad_per_entry(entries, out, tag)
+        fig_nomad_entries_over_time(r, entries, out, tag)
     s = summarise(r, entries)
     s['n_entries_of_this_run'] = len(entries)
     s['n_entries_reprocessed_later'] = n_found - len(entries)
