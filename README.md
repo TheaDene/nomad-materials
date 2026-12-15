@@ -5,6 +5,33 @@ NOMAD encyclopedia it selects a representative structure among the material's
 entries, describes it (symmetry, Wyckoff positions, conventional cell) and
 finds the most similar materials (k nearest neighbours of MBTR descriptors).
 
+## How it works
+
+A NOMAD Action (Temporal, CPU worker) builds one `MaterialsEntry` per
+`material_id` in three steps:
+
+1. **Records.** It reads the material's calculation entries, picks a
+   representative structure, and resolves its conventional cell, symmetry
+   and Wyckoff positions (from NOMAD's topology, or MatID if the topology
+   doesn't have them).
+2. **Neighbours.** It computes an MBTR descriptor per material and the k
+   nearest neighbours among *all* materials processed so far (cosine
+   similarity, k = 10 by default), plus neighbour-graph statistics.
+3. **Entries.** It writes one `<material_id>/<material_id>.archive.json` per
+   material into a fixed set of uploads, and NOMAD processes them with its
+   own archive.json parser.
+
+The calculation entries come from the installation itself (`oasis`), the
+NOMAD API (`api`), or a local folder (`local`, written by
+`materials_db/download.py`).
+
+The steps only communicate through shared stores in `cache_dir`: records,
+MBTRs and neighbour lists. These are reused across runs, so a new run
+recomputes only what changed, and NOMAD is sent only the entries that
+changed. Every run keeps its state in a run folder: a failed run is resumed
+by its `run_id`, and a resume is refused if the user, the configuration or
+the deployment options changed.
+
 ## What the plugin provides
 
 | Entry point | What it is |
@@ -13,10 +40,9 @@ finds the most similar materials (k nearest neighbours of MBTR descriptors).
 | `nomad_materials_schema` | `MaterialsEntry`: the data model of one material (coverage, symmetry, Wyckoff positions, resolved structure, neighbourhood, neighbour-graph statistics, figures). |
 | `nomad_materials_app` | The **Materials** search app (`/apps/materials`). |
 
-The pipeline itself (`src/nomad_materials/data_processing/materials_db/`)
-has three steps that only talk through files in a shared store directory:
-records and descriptors per material, neighbour lists over all materials,
-and the entries.
+`normalize` of `MaterialsEntry` computes nothing: it checks the resolved
+structure and copies exactly `results.material.elements` and one topology
+node into `results`, so NOMAD's search and the Materials app can use them.
 
 ## Configuring the action
 
@@ -40,6 +66,72 @@ plugins:
 material to new uploads. All options and their defaults are in
 `src/nomad_materials/actions/materials/__init__.py` and
 `src/nomad_materials/pipeline_options.py`.
+
+## Code overview
+
+1. `src/nomad_materials/actions/materials/workflows.py`: how a run proceeds.
+2. `src/nomad_materials/actions/materials/activities.py`: the steps, resume
+   and the upload groups.
+3. `src/nomad_materials/data_processing/materials_db/layout.py`: the three
+   pipeline steps and the stores.
+4. `src/nomad_materials/schema_packages/materials_schema.py`: the data model
+   and what `normalize` does.
+
+The standalone pipeline in `dev/` is the earlier prototype; it is not part
+of the plugin and is excluded from linting.
+
+## Tests and validation
+
+The tests (`tests/`) run without network or a running NOMAD: the NOMAD API,
+NOMAD's uploads and the MBTR calculation are faked, and the workflow runs on
+Temporal's time-skipping test server. The tests in
+`tests/test_processing_oasis.py` run NOMAD's real processing and search
+against a local MongoDB/Elasticsearch, in a separate database and index;
+they are skipped when neither is reachable.
+
+Crash and resume are tested:
+- a run interrupted after any step and resumed gives exactly the same
+  entries as an uninterrupted run;
+- crashes in the middle of a chunk, around creating an upload and around
+  starting NOMAD's processing are tested separately;
+- a material whose computation hangs is stopped after a timeout, and the
+  rest of its chunk carries on.
+
+Measured on a local Oasis (NOMAD 2.0.1, December 2026), 1000 Si materials
+from local files:
+
+| | First run | Rerun, nothing changed |
+|---|---|---|
+| Fetch | 66 s | 1.6 s |
+| Compute (records, MBTRs) | 212 s | 1.8 s (all reused) |
+| Build entries | 16 s | 14 s |
+| NOMAD processing | ~4.7 min | none (0 entries sent) |
+
+## Known limitations
+
+- **The real NOMAD upload calls** (`actions/materials/uploads.py`) are faked
+  in the tests; they were checked by hand on a local Oasis.
+- **Two runs writing to the same stores at once:** the stores are built for
+  it (append-only, newest row wins), but no test covers it.
+- **Uploads are processed one at a time:** on a default NOMAD installation,
+  the internal worker processes one upload at a time. NOMAD's processing
+  then dominates large runs (about 0.1–0.3 s per entry locally), so a large
+  deployment may need more processing workers.
+- **`pipeline.compute_materials`** is long and could be split up.
+
+## Changes in 0.5.0
+
+Breaking changes compared with 0.3.0:
+- **The `.db` parser is removed.** Entries are created only by the action.
+  Its structure code moved to `materials_db/structure_builder.py`.
+- **The schema is regrouped** into subsections (`coverage`,
+  `parent_symmetry`, `representative_selection`, `neighbourhood`,
+  `neighbourhood_graph`, `wyckoff_positions`, `resolved_structure`), and
+  `normalize` no longer runs MatID. Entries made by the old parser would
+  need to be rebuilt with the action.
+- **`nomad-lab>=2.0.1`** is required (Actions/Temporal).
+- **The `dev` extra** pulls in `nomad-lab[infrastructure]` (Temporal,
+  MongoDB client), so the action's tests can run.
 
 This plugin was generated with `Cookiecutter` along with `@nomad`'s [`cookiecutter-nomad-plugin`](https://github.com/FAIRmat-NFDI/cookiecutter-nomad-plugin) template.
 
