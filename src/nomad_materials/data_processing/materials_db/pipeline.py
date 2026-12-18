@@ -1023,7 +1023,7 @@ def compute_materials(fetched: dict, root, settings=None, *, work: Path,  # noqa
     for m in no_usable:
         if m not in {f["material_id"] for f in failures
                      if f["stage"] in ("representative", "record", "compute")}:
-            fail("material", "no entries in the index" if m not in sample
+            fail("material", "no public entries found" if m not in sample
                  else "no usable entries", material_id=m)
     report = {"n_material_ids": len(ids), "n_materials": len(all_records),
               "n_unchanged": len(unchanged), "n_records_written": len(new_records),

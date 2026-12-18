@@ -11,9 +11,11 @@ reach):
     records/              JsonShardStore, key material_id: one record per
                           material (representative, statistics, symmetry,
                           conventional cell), written by process_materials
-    entries/              JsonShardStore, key material_id: entry_id of the
-                          material's entry in NOMAD, written by build_entries
-                          (links in the nearest-neighbour figures)
+    entries/<account>/    JsonShardStore, key material_id: entry_id of the
+                          material's newest entry in NOMAD, for the links
+                          between materials. One store per account that owns
+                          uploads (a hash of its id): a link never goes to an
+                          entry of another account, which may be private
     mbtr-<hash>/          everything that depends on the descriptor config
       store.json, shards/ FeatureStore: one MBTR row per material
       neighbours/         JsonShardStore, key material_id: neighbour list
@@ -29,8 +31,10 @@ gets new MBTR rows and neighbour lists, while the records stay valid.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -41,6 +45,25 @@ from .jsonstore import JsonShardStore
 # titles). The entry point option ``k`` defaults to it; a k in a
 # *.materials.json is ignored.
 KNN_K = 10
+
+# a material_id names files and folders (of a run, of an upload), so it can
+# never be a path: no separators, no dots
+MATERIAL_ID_PATTERN = r"^[A-Za-z0-9_-]+$"
+MATERIAL_ID_MAX_LENGTH = 128
+
+
+def is_material_id(text: str) -> bool:
+    return (len(text) <= MATERIAL_ID_MAX_LENGTH
+            and re.fullmatch(MATERIAL_ID_PATTERN, text) is not None)
+
+
+def check_material_id(material_id: str) -> str:
+    """``material_id`` if it is one, else ValueError. For every place that
+    makes a path from an id: the id may come from a file or a store written
+    before the input was checked."""
+    if not is_material_id(material_id):
+        raise ValueError(f"not a material id: {material_id!r:.80}")
+    return material_id
 
 
 @dataclass(frozen=True)
@@ -94,10 +117,14 @@ class MaterialsSettings:
 
 
 class MaterialsRoot:
-    """Paths and stores under one root directory (module docstring)."""
+    """Paths and stores under one root directory (module docstring).
+    ``account_id``: whose entries ``entries`` holds; None: a single-user
+    script (runner.run_materials)."""
 
-    def __init__(self, root: os.PathLike):
+    def __init__(self, root: os.PathLike, account_id: str | None = None):
         self.root = Path(root).expanduser()
+        self.account = (hashlib.sha256(account_id.encode()).hexdigest()[:16]
+                        if account_id else "local")
         self.root.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -106,7 +133,12 @@ class MaterialsRoot:
 
     @property
     def entries(self) -> JsonShardStore:
-        return JsonShardStore(self.root / "entries")
+        return JsonShardStore(self.root / "entries" / self.account)
+
+    def all_entries(self) -> list[JsonShardStore]:
+        """The entries stores of all accounts."""
+        return [JsonShardStore(p.parent)
+                for p in sorted((self.root / "entries").glob("*/shards"))]
 
     def descriptor_dir(self, descriptor_hash: str) -> Path:
         return self.root / f"mbtr-{descriptor_hash}"

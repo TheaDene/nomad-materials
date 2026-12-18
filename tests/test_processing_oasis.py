@@ -105,6 +105,16 @@ def test_every_entry_processed_with_the_id_the_action_gave_it(processed):
         assert e.entry_id == processed["entry_ids"][e.mainfile.split("/")[0]]
 
 
+def test_maintenance_asks_nomads_database_which_entries_exist(processed):
+    from nomad_materials.data_processing.materials_db.maintenance import (
+        _entries_in_nomad,
+    )
+
+    there = set(processed["entry_ids"].values())
+    assert _entries_in_nomad([*there, "gone"]) == there
+    assert _entries_in_nomad([]) == set()
+
+
 @pytest.mark.parametrize("mid", sorted(MATERIALS))
 def test_saved_archive_has_the_figure(processed, mid):
     data = processed["archives"][mid]["data"]

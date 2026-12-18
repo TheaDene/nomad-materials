@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("temporalio")
 pytest.importorskip("nomad")
+from nomad_fakes import PAT  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 ENTRY_POINT = "nomad_materials.actions.materials:materials_action"
@@ -17,7 +18,7 @@ ENTRY_POINT = "nomad_materials.actions.materials:materials_action"
 # snake_case verb_noun, input model <CamelCase>Input
 PLANNED_ACTIVITIES = [
     "prepare_run", "fetch_chunk", "compute_chunk", "compute_neighbors",
-    "compute_graph_stats", "create_upload", "build_entries_chunk", "start_processing",
+    "compute_graph_stats", "build_entries_chunk", "start_processing",
     "get_processing_status", "finalize_run",
 ]
 
@@ -54,7 +55,7 @@ def test_entry_point_loads_an_action_on_the_cpu_queue(entry_point):
     assert action.task_queue == TaskQueue.CPU == entry_point.task_queue
     assert action.workflow is MaterialsWorkflow
     from nomad_materials.actions.materials.activities import ACTIVITIES
-    assert action.activities == ACTIVITIES and len(ACTIVITIES) == 11
+    assert action.activities == ACTIVITIES and len(ACTIVITIES) == 9
 
 
 def test_workflow_runs_in_the_temporal_sandbox():
@@ -85,8 +86,10 @@ def test_start_form(entry_point):
     # user_id is filled in by NOMAD, position is internal
     assert set(schema["properties"]) == {
         "material_ids", "material_ids_text", "max_per_material", "query",
-        "min_samples", "force_recompute", "ego_graph_two_hops", "resume_run_id"}
-    assert schema.get("required", []) == []        # ids or resume: validator
+        "min_samples", "force_recompute", "ego_graph_two_hops", "resume_run_id",
+        "pat"}
+    assert schema["required"] == ["pat"]           # ids or resume: validator
+    assert schema["properties"]["pat"]["format"] == "password"     # not shown
 
 
 def test_nomad_validates_the_start_input(entry_point, monkeypatch):
@@ -96,7 +99,7 @@ def test_nomad_validates_the_start_input(entry_point, monkeypatch):
     monkeypatch.setattr(plugin_adapter, "get_actions",
                         lambda: {ENTRY_POINT: entry_point})
     data = plugin_adapter.validate_action_arg(
-        ENTRY_POINT, {"user_id": "u", "material_ids": ["m1"]})
+        ENTRY_POINT, {"user_id": "u", "pat": PAT, "material_ids": ["m1"]})
     assert data.material_ids == ["m1"]
 
 
@@ -105,13 +108,26 @@ def test_input_rejects_empty_material_ids(ids):
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
     with pytest.raises(ValidationError):
-        MaterialsWorkflowInput(user_id="u", material_ids=ids)
+        MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids=ids)
+
+
+@pytest.mark.parametrize("bad", [
+    "/abs/path", "..", ".", "../../x", "a/b", "a\\b", "m1\nm2", "m 1", "m*",
+    "x" * 129])
+def test_listed_material_ids_cannot_be_paths(bad):
+    """An id names a folder of the run and of the upload (written, and
+    deleted before a retry writes it again): the list takes the same
+    characters as the pasted text."""
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    with pytest.raises(ValidationError):
+        MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids=["m1", bad])
 
 
 def test_resume_needs_no_material_ids():
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
-    data = MaterialsWorkflowInput(user_id="u", resume_run_id="run-1")
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, resume_run_id="run-1")
     assert data.material_ids == []
 
 
@@ -123,7 +139,7 @@ def test_run_ids_cannot_leave_the_runs_directory(run_id):
     )
 
     with pytest.raises(ValidationError):
-        MaterialsWorkflowInput(user_id="u", resume_run_id=run_id)
+        MaterialsWorkflowInput(user_id="u", pat=PAT, resume_run_id=run_id)
     with pytest.raises(ValidationError):
         FetchChunkInput(run_id=run_id, chunk_index=0)
 
@@ -141,7 +157,7 @@ def test_input_is_a_materials_config():
         check_config,
     )
 
-    data = MaterialsWorkflowInput(user_id="u", material_ids=[" m1 ", "m2"])
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids=[" m1 ", "m2"])
     cfg = data.to_config()
     assert check_config(cfg) is cfg
     assert cfg["material_ids"] == ["m1", "m2"]
@@ -166,11 +182,11 @@ def test_continue_as_new_input_carries_no_ids():
         PrepareRunOutput,
     )
 
-    data = MaterialsWorkflowInput(user_id="u", resume_run_id="r1")
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, resume_run_id="r1")
     assert data.material_ids == []
     again = MaterialsWorkflowInput.model_validate_json(data.model_dump_json())
     assert again == data                     # survives the pydantic converter
-    out = PrepareRunOutput(n_chunks=200, resumed=True, phase="materials",
+    out = PrepareRunOutput(run_id="r1", n_chunks=200, resumed=True, phase="materials",
                            next_chunk=50)
     assert PrepareRunOutput.model_validate_json(out.model_dump_json()) == out
 
@@ -195,7 +211,7 @@ def test_users_cannot_set_internal_fields(entry_point, monkeypatch, extra):
                         lambda: {ENTRY_POINT: entry_point})
     with pytest.raises(ValidationError):
         plugin_adapter.validate_action_arg(
-            ENTRY_POINT, {"user_id": "u", "material_ids": ["m1"], **extra})
+            ENTRY_POINT, {"user_id": "u", "pat": PAT, "material_ids": ["m1"], **extra})
 
 
 def test_options_are_the_pipeline_options(entry_point):
@@ -227,7 +243,7 @@ def test_options_are_the_pipeline_options(entry_point):
 def test_pasted_ids_are_split_stripped_and_deduplicated(text, ids):
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
-    data = MaterialsWorkflowInput(user_id="u", material_ids_text=text)
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids_text=text)
     assert data.material_ids == ids
     assert data.material_ids_text == ""             # moved into material_ids
     assert data.to_config()["material_ids"] == ids  # config.json as before
@@ -237,8 +253,10 @@ def test_pasted_ids_give_the_same_config_as_a_list():
     """Same config (and so the same config hash) as the ids given as a list."""
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
-    pasted = MaterialsWorkflowInput(user_id="u", material_ids_text="m1, m2\nm3")
-    listed = MaterialsWorkflowInput(user_id="u", material_ids=["m1", "m2", "m3"])
+    pasted = MaterialsWorkflowInput(user_id="u", pat=PAT,
+                                    material_ids_text="m1, m2\nm3")
+    listed = MaterialsWorkflowInput(user_id="u", pat=PAT,
+                                    material_ids=["m1", "m2", "m3"])
     assert pasted.to_config() == listed.to_config()
     assert pasted == listed
 
@@ -248,7 +266,7 @@ def test_pasted_ids_survive_the_temporal_round_trip():
     material_ids only, and validates again."""
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
-    data = MaterialsWorkflowInput(user_id="u", material_ids_text="m1 m2")
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids_text="m1 m2")
     again = MaterialsWorkflowInput.model_validate_json(data.model_dump_json())
     assert again == data and again.material_ids == ["m1", "m2"]
 
@@ -258,6 +276,8 @@ def test_pasted_ids_survive_the_temporal_round_trip():
     ({"material_ids_text": ", ,\n,"}, "holds no material ids"),
     ({"material_ids_text": '["m1", "m2"]'}, "not material ids"),
     ({"material_ids_text": "m1; m2"}, "not material ids"),
+    ({"material_ids_text": "m1, ../../x"}, "not material ids"),
+    ({"material_ids_text": "x" * 129}, "not material ids"),
     ({}, "required unless resume_run_id"),
     ({"material_ids_text": "   \n  "}, "required unless resume_run_id"),
     ({"material_ids": ["m1"], "material_ids_text": "m1",
@@ -267,13 +287,13 @@ def test_id_source_errors(fields, message):
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
     with pytest.raises(ValidationError, match=message):
-        MaterialsWorkflowInput(user_id="u", **fields)
+        MaterialsWorkflowInput(user_id="u", pat=PAT, **fields)
 
 
 def test_resume_with_pasted_ids():
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
-    data = MaterialsWorkflowInput(user_id="u", resume_run_id="r1",
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, resume_run_id="r1",
                                   material_ids_text="m1\nm2")
     assert data.material_ids == ["m1", "m2"]
 
@@ -286,11 +306,11 @@ def test_nomad_validates_pasted_ids(entry_point, monkeypatch):
     monkeypatch.setattr(plugin_adapter, "get_actions",
                         lambda: {ENTRY_POINT: entry_point})
     data = plugin_adapter.validate_action_arg(
-        ENTRY_POINT, {"user_id": "u", "material_ids_text": "m1,m2\nm1"})
+        ENTRY_POINT, {"user_id": "u", "pat": PAT, "material_ids_text": "m1,m2\nm1"})
     assert data.material_ids == ["m1", "m2"]
     with pytest.raises(ValidationError, match="not in both"):
         plugin_adapter.validate_action_arg(
-            ENTRY_POINT, {"user_id": "u", "material_ids": ["m1"],
+            ENTRY_POINT, {"user_id": "u", "pat": PAT, "material_ids": ["m1"],
                           "material_ids_text": "m2"})
 
 
@@ -307,3 +327,53 @@ def test_the_form_shows_the_text_field_as_a_text_area(entry_point):
     field = schema["properties"]["material_ids_text"]
     assert field["type"] == "string" and "anyOf" not in field
     assert field["uiSchema"]["ui:widget"] == "textarea"
+
+
+# --------------------------------------------------------------------------- #
+# the personal access token, and the run to resume
+# --------------------------------------------------------------------------- #
+def test_the_pat_reaches_the_worker_and_nothing_else():
+    """Temporal's payloads (which NOMAD encrypts) carry it; the action input
+    NOMAD stores, the run's config and anything printed do not."""
+    from nomad.actions.serialization import _to_dict
+    from temporalio.contrib.pydantic import pydantic_data_converter
+
+    from nomad_materials.actions.materials.models import (
+        MaterialsWorkflowInput,
+        PrepareRunInput,
+        StartProcessingInput,
+    )
+
+    data = MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids=["m1"])
+    for model in (data, PrepareRunInput(run_id="r", workflow_input=data),
+                  StartProcessingInput(run_id="r", pat=data.pat)):
+        convert = pydantic_data_converter.payload_converter
+        [again] = convert.from_payloads(convert.to_payloads([model]), [type(model)])
+        pat = getattr(again, "pat", None) or again.workflow_input.pat
+        assert pat.get_secret_value() == PAT
+        assert PAT not in f"{model} {model!r} {_to_dict(model)}"
+    assert PAT not in str(data.to_config())
+
+
+def test_a_wrong_pat_is_refused_by_the_form_without_showing_it():
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    with pytest.raises(ValidationError, match="nomad_pat_") as e:
+        MaterialsWorkflowInput(user_id="u", pat="my-password", material_ids=["m1"])
+    assert "my-password" not in str(e.value)
+    # nor does an error elsewhere show the right one
+    with pytest.raises(ValidationError) as e:
+        MaterialsWorkflowInput(user_id="u", pat=PAT, material_ids=[], extra=1)
+    assert PAT not in str(e.value)
+    pasted = MaterialsWorkflowInput(user_id="u", pat=f" {PAT}\n", material_ids=["m1"])
+    assert pasted.pat.get_secret_value() == PAT
+
+
+def test_a_run_can_be_named_by_the_id_of_its_action():
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    run = "12345678-1234-4234-8234-123456789abc"
+    user = "00000000-0000-4000-8000-000000000001"
+    for name in (run, f"{ENTRY_POINT}-{user}-{run}", f" {ENTRY_POINT}-{user}-{run}\n"):
+        data = MaterialsWorkflowInput(user_id="u", pat=PAT, resume_run_id=name)
+        assert data.resume_run_id == run

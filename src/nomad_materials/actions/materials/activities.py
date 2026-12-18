@@ -4,7 +4,9 @@ computation, synchronous (NOMAD's worker runs them in its thread pool).
 Every activity
   * takes ``run_id`` (and ``chunk_index``); everything else is read from the
     run directory (run_state.py). Temporal never carries material_id lists
-    except into prepare_run;
+    except into prepare_run. The PAT is the exception: it is in no file, and
+    the two activities that write to NOMAD (prepare_run, start_processing)
+    get it as input;
   * skips work whose output exists (done markers), writes atomically, and so
     is idempotent: a retry or a resumed run repeats nothing that finished;
   * sends heartbeats from a background thread for its whole duration, also
@@ -25,7 +27,6 @@ import json
 import logging
 import shutil
 import time
-from collections.abc import Callable
 from pathlib import Path
 
 from temporalio import activity
@@ -37,8 +38,6 @@ from nomad_materials.actions.materials.models import (
     ComputeChunkInput,
     ComputeGraphStatsInput,
     ComputeNeighborsInput,
-    CreateUploadInput,
-    CreateUploadOutput,
     FetchChunkInput,
     FinalizeRunInput,
     GetProcessingStatusInput,
@@ -47,15 +46,13 @@ from nomad_materials.actions.materials.models import (
     PrepareRunInput,
     PrepareRunOutput,
     ScheduleOptions,
-    StartGroupProcessingInput,
     StartProcessingInput,
+    run_id_of,
 )
 from nomad_materials.actions.materials.run_state import (
     RunConfigError,
     RunDir,
     config_hash,
-    group_of,
-    group_upload_id,
     mainfile,
     read_json,
     write_json,
@@ -78,6 +75,7 @@ def load_options():
     """The action's entry point with this installation's nomad.yaml options."""
     from nomad.config import config
 
+    config.load_plugins()      # done already in a worker, not in a command
     return config.get_plugin_entry_point(ENTRY_POINT_ID)
 
 
@@ -104,12 +102,14 @@ def _rate_limit_heartbeat(seconds: float):
         activity.heartbeat(f"NOMAD API rate limit: waiting {seconds:.0f} s")
 
 
-def _uploads():
+def _uploads(ep):
     if UPLOADS is not None:
         return UPLOADS
+    from nomad.config import config
+
     from nomad_materials.actions.materials.uploads import NomadUploads
 
-    return NomadUploads()
+    return NomadUploads(ep.nomad_api_url or f"{config.api_url()}/v1")
 
 
 def _make_calc():
@@ -120,12 +120,20 @@ def _make_calc():
     return EntryMBTR
 
 
-def _stores(ep):
+def _action_running(workflow_id: str) -> bool:
+    """Is the action with this id (still) running?"""
+    from nomad.actions.manager import get_action_status
+
+    return get_action_status(workflow_id).name == "RUNNING"
+
+
+def _stores(ep, account_id: str | None = None):
+    """The shared stores; ``account_id``: whose entries the links go to."""
     from nomad_materials.data_processing.materials_db.layout import MaterialsRoot
 
     if ep.cache_dir:
-        return MaterialsRoot(Path(ep.cache_dir).expanduser())
-    return MaterialsRoot(materials_dir() / "stores")
+        return MaterialsRoot(Path(ep.cache_dir).expanduser(), account_id)
+    return MaterialsRoot(materials_dir() / "stores", account_id)
 
 
 def _run_options(ep):
@@ -197,7 +205,7 @@ def _timed(run: RunDir, name: str, i, timer, t0: float):
 def _context(run_id: str, ep):
     from nomad_materials.data_processing.materials_db.timing import PipelineTimer
 
-    run = RunDir(materials_dir() / "runs", run_id)
+    run = RunDir.find(materials_dir() / "runs", run_id)
     log = _Log()
     return run, log, PipelineTimer(), time.perf_counter()
 
@@ -205,29 +213,43 @@ def _context(run_id: str, ep):
 # --------------------------------------------------------------------------- #
 # activities
 # --------------------------------------------------------------------------- #
-def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
-    """New run: check the input, write the chunks, prune deleted materials
-    from the shared stores, then config.json. Prepared run (resume, retry):
-    check user and config hash, and return where it continues."""
-    from nomad_materials.data_processing.materials_db import runner
+def _check_user(ep, user_id: str):
+    """RunConfigError unless ``user_id`` is one of the entry point's
+    ``users`` or in one of its ``groups``. NOMAD's HTTP API checks the same
+    when an action is started, with two gaps closed here: without users and
+    groups it lets everybody in, and start_action() called by other code
+    checks nothing."""
+    if not ep.users and not ep.groups:
+        raise RunConfigError(
+            "nobody may run this action yet: an administrator has to select its "
+            "users in nomad.yaml (plugins.entry_points.options."
+            f"'{ENTRY_POINT_ID}': users or groups)")
+    if user_id in (ep.users or ()):
+        return
+    if ep.groups:
+        from nomad.mongo.groups import MongoUserGroup
 
-    run, log, timer, t0 = _context(data.run_id, ep)
+        if set(ep.groups) & set(MongoUserGroup.get_ids_by_user_id(user_id)):
+            return
+    raise RunConfigError(f"user {user_id} is not allowed to run this action")
+
+
+def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
+    """Before anything else: may the user run the action, and can the PAT do
+    what the run needs? New run: check the input, create the run's upload
+    (empty: a wrong address or a reached upload limit shows now, not after
+    hours of computing), write the chunks, then config.json. Prepared run
+    (resume, retry, continue as new): _resume."""
     inp, options = data.workflow_input, ep.model_dump()
+    _check_user(ep, inp.user_id)
+    run, log, timer, t0 = _context(data.run_id, ep)
+    # an action that goes on after a retry or continue-as-new has used up some
+    # of the PAT's time already: then it only has to be valid
+    goes_on = run.prepared and run.config().get("workflow_id") == data.workflow_id
+    uploads = _uploads(ep)
+    account_id = uploads.account(inp.pat, 0 if goes_on else ep.min_pat_lifetime_h)
     if run.prepared:
-        cfg = run.config()
-        if cfg["user_id"] != inp.user_id:
-            raise RunConfigError(f"run {run.run_id} belongs to another user")
-        # without material_ids: continue with the run's own settings
-        wanted = inp.to_config() if inp.material_ids else cfg["run"]
-        if config_hash(wanted, options) != cfg["config_hash"]:
-            raise RunConfigError(
-                f"run {run.run_id} was started with another configuration "
-                "(material_ids, settings or deployment options); start a new run")
-        phase, next_chunk = run.position()
-        log.info("resuming materials run", run_id=run.run_id, phase=phase,
-                 next_chunk=next_chunk, n_chunks=cfg["n_chunks"])
-        return PrepareRunOutput(n_chunks=cfg["n_chunks"], resumed=True, phase=phase,
-                                next_chunk=next_chunk, schedule=_schedule(ep))
+        return _resume(run, data, ep, uploads, account_id, log, goes_on=goes_on)
     if not inp.material_ids:
         raise RunConfigError(f"there is no run {run.run_id} to resume")
 
@@ -236,44 +258,75 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
     settings = run_options.settings(run_config)
     if settings.species == "observed":
         raise RunConfigError("species 'observed' cannot be used for a run")
-    # sorted by upload group: a group's materials sit in few neighbouring
-    # chunks, so it can go to NOMAD as soon as these are written
-    n_groups = ep.upload_groups
-    ids = sorted(set(run_config["material_ids"]),
-                 key=lambda m: (group_of(m, n_groups), m))
+    make_client(run_options, run_config, ep)     # fails now if it cannot be read
+    if not run.upload_file.exists():
+        write_json(run.upload_file, {"upload_id": uploads.create(
+            inp.pat, account_id, f"Materials run {run.run_id}")})
+    ids = sorted(set(run_config["material_ids"]))
     chunks = [ids[i:i + ep.chunk_size] for i in range(0, len(ids), ep.chunk_size)]
     for i, chunk in enumerate(chunks):
         write_json(run.chunk_file(i), chunk)
-    # deleted materials out of the shared stores (needs the installation's
-    # index: source 'oasis'); their neighbors' lists are recomputed later,
-    # their entries deleted from their upload group
-    client = make_client(run_options, run_config, ep)
-    removed: set = set()
-    stale = runner.prune(_stores(ep), settings, ids, client, _make_calc(),
-                         log.info, log.warning, timer, removed=removed)
-    write_json(run.stale_file, sorted(stale))
-    write_json(run.removed_file, sorted(removed))
-    group_chunks: dict = {}
-    for i, chunk in enumerate(chunks):
-        for m in chunk:
-            group_chunks.setdefault(group_of(m, n_groups), set()).add(i)
-    for m in removed:
-        group_chunks.setdefault(group_of(m, n_groups), set())
-    write_json(run.groups_file, {
-        str(g): {"upload_id": group_upload_id(ep.upload_collection, n_groups, g),
-                 "chunks": sorted(c)}
-        for g, c in sorted(group_chunks.items())})
     write_json(run.config_file, {
-        "run_id": run.run_id, "user_id": inp.user_id, "run": run_config,
+        "run_id": run.run_id, "user_id": inp.user_id, "account_id": account_id,
+        "workflow_id": data.workflow_id, "run": run_config,
         "options": {k: options.get(k) for k in sorted(options)},
         "config_hash": config_hash(run_config, options),
         "n_chunks": len(chunks), "n_material_ids": len(ids),
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     log.info("materials run prepared", run_id=run.run_id, n_material_ids=len(ids),
-             n_chunks=len(chunks), n_pruned_lists=len(stale))
+             n_chunks=len(chunks), upload_id=run.upload_id)
     _timed(run, "prepare_run", None, timer, t0)
-    return PrepareRunOutput(n_chunks=len(chunks), phase="materials", next_chunk=0,
-                            schedule=_schedule(ep))
+    return PrepareRunOutput(run_id=run.run_id, n_chunks=len(chunks),
+                            phase="materials", next_chunk=0, schedule=_schedule(ep))
+
+
+def _resume(run: RunDir, data: PrepareRunInput, ep, uploads, account_id: str, log,
+            *, goes_on: bool) -> PrepareRunOutput:
+    """Where a prepared run continues, after checking that it may: the same
+    user, PAT account and configuration. Another action than the one that
+    worked on it (``goes_on`` False) takes the run over: not while that one
+    is still running, and only if the run's upload can still be written. A
+    run whose upload NOMAD failed to process sends its entries again."""
+    cfg, inp = run.config(), data.workflow_input
+    if cfg["user_id"] != inp.user_id:
+        raise RunConfigError(f"run {run.run_id} belongs to another user")
+    # without material_ids: continue with the run's own settings
+    wanted = inp.to_config() if inp.material_ids else cfg["run"]
+    if config_hash(wanted, ep.model_dump()) != cfg["config_hash"]:
+        raise RunConfigError(
+            f"run {run.run_id} was started with another configuration "
+            "(material_ids, settings or deployment options); start a new run")
+    if cfg["account_id"] != account_id:
+        raise RunConfigError(
+            f"the upload of run {run.run_id} belongs to another account than the "
+            "personal access token (PAT): use one of the same account")
+    if not goes_on:
+        before = cfg.get("workflow_id")
+        if before and _action_running(before):
+            raise RunConfigError(
+                f"run {run.run_id} is still being worked on by the action "
+                f"{before}: wait for it or stop it first")
+        run.reopen_processing()
+        if not run.result_file.exists():
+            _check_upload(run, uploads.state(run.upload_id), account_id)
+        write_json(run.config_file, {**cfg, "workflow_id": data.workflow_id})
+        run.resumed_by(run_id_of(data.workflow_id) or run.run_id)
+    phase, next_chunk = run.position()
+    log.info("resuming materials run", run_id=run.run_id, phase=phase,
+             next_chunk=next_chunk, n_chunks=cfg["n_chunks"])
+    return PrepareRunOutput(run_id=run.run_id, n_chunks=cfg["n_chunks"], resumed=True,
+                            phase=phase, next_chunk=next_chunk, schedule=_schedule(ep))
+
+
+def _check_upload(run: RunDir, state, account_id: str):
+    """RunConfigError if the run's upload can no longer take its entries."""
+    problem = ("was deleted" if not state.exists
+               else "is published" if state.published
+               else "belongs to another account now"
+               if state.main_author != account_id else None)
+    if problem:
+        raise RunConfigError(f"the upload {run.upload_id} of run {run.run_id} "
+                             f"{problem}: start a new run")
 
 
 def _schedule(ep) -> ScheduleOptions:
@@ -349,8 +402,7 @@ def compute_chunk(data: ComputeChunkInput, ep) -> ChunkOutput:
 def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
     """Step 2: neighbor lists against all materials in the shared stores.
     With the option graph_stats: the lists of ALL materials, one build (what
-    compute_graph_stats needs); else those of the run's materials and of
-    those the pruning invalidated."""
+    compute_graph_stats needs); else those of the run's materials."""
     from nomad_materials.data_processing.materials_db import runner
     from nomad_materials.data_processing.materials_db.neighbours import (
         compute_neighbours,
@@ -366,6 +418,9 @@ def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
         if report is None:
             raise RuntimeError(f"chunk {i} of run {run.run_id} is not computed yet")
         reports.append(report)
+    # the materials that will get an entry: _entry_ids
+    write_json(run.with_record_file,
+               sorted({m for r in reports for m in r["with_record"]}))
     with_mbtr = sorted({m for r in reports for m in r["with_mbtr"]})
     hashes = {r["descriptor_hash"] for r in reports if r.get("descriptor_hash")}
     if len(hashes) > 1:
@@ -382,7 +437,7 @@ def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
         query = runner.lists_to_compute(
             root, settings, {"with_mbtr": with_mbtr,
                              "descriptor_hash": next(iter(hashes), None)},
-            read_json(run.stale_file, []), log.info, timer)
+            log.info, timer)
         n_lists = len(query)
         if query:
             nb = compute_neighbours(root, settings, query_ids=query,
@@ -428,67 +483,21 @@ def compute_graph_stats(data: ComputeGraphStatsInput, ep) -> ChunkOutput:
     return ChunkOutput(n_materials=summary["n_materials"])
 
 
-def create_upload(data: CreateUploadInput, ep) -> CreateUploadOutput:
-    """The upload groups the run writes to, created if they do not exist yet
-    (their ids are fixed, run_state.group_upload_id, so a retry or another
-    run finds them). A new group is owned by the user of the run that
-    creates it.
-
-    Then the entry id every material of the run will have (group upload id
-    + mainfile) goes into the shared entry-location store, so the entries of
-    every chunk can link to the materials of every other chunk."""
-    run, log, _, _ = _context(data.run_id, ep)
-    uploads = _uploads()
-    groups = run.groups()
-    info = read_json(run.upload_file) or {}
-    n_created = 0
-    if not info.get("created"):
-        user_id, n_groups = run.config()["user_id"], _n_groups(run)
-        for g, group in sorted(groups.items()):
-            if not uploads.state(group["upload_id"]).exists:
-                uploads.create(group["upload_id"], user_id,
-                               name=f"Materials ({ep.upload_collection}) "
-                                    f"{g + 1}/{n_groups}")
-                n_created += 1
-        info = {"created": True}
-        write_json(run.upload_file, info)
-        log.info("upload groups ready", run_id=run.run_id, n_uploads=len(groups),
-                 n_created=n_created)
-    if "locations" not in info:
-        n = _stores(ep).entries.put_many(_planned_locations(run))
-        write_json(run.upload_file, {**info, "locations": n})
-    return CreateUploadOutput(n_uploads=len(groups), n_created=n_created)
-
-
-def _n_groups(run: RunDir) -> int:
-    return int(run.config()["options"]["upload_groups"])
-
-
-def _upload_of(run: RunDir) -> Callable[[str], str]:
-    """material_id -> the id of its group upload."""
-    groups, n_groups = run.groups(), _n_groups(run)
-    return lambda m: groups[group_of(m, n_groups)]["upload_id"]
-
-
-def _planned_locations(run: RunDir):
-    """{material_id, entry_id} of every material of the run with a record."""
+def _entry_ids(run: RunDir) -> dict[str, str]:
+    """material_id -> the entry id it will have in the run's upload, for every
+    material of the run with a record: the entries of every chunk can link to
+    those of every other chunk."""
     from nomad import utils
 
-    upload_of = _upload_of(run)
-    for i in range(run.n_chunks):
-        done = read_json(run.compute_done(i))
-        if done is None:
-            raise RuntimeError(f"chunk {i} of run {run.run_id} is not computed yet")
-        for m in done["with_record"]:
-            yield {"material_id": m,
-                   "entry_id": utils.generate_entry_id(upload_of(m), mainfile(m))}
+    upload_id = run.upload_id
+    return {m: utils.generate_entry_id(upload_id, mainfile(m))
+            for m in read_json(run.with_record_file, [])}
 
 
 def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
     """Step 3 for one chunk: a <material_id>.archive.json per material with
-    a record, with the entry id it will have in its upload group (the
-    figures' links), into archives/group-<g>/<material_id>/."""
-    from nomad import utils
+    a record, with the entry id it will have in the run's upload (the
+    figures' links), into archives/<material_id>/."""
     from nomad.datamodel import EntryArchive, EntryMetadata
 
     from nomad_materials.data_processing.materials_db import runner
@@ -500,33 +509,32 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
         done = read_json(run.entries_done(i))
         return ChunkOutput(n_materials=len(done["built"]),
                            n_failed=len(done["no_record"]), skipped=True)
-    if "locations" not in (read_json(run.upload_file) or {}):
-        raise RuntimeError(f"run {run.run_id} has no upload groups yet")
     ids = run.chunk(i)
-    upload_of, n_groups = _upload_of(run), _n_groups(run)
-    entry_ids = {m: utils.generate_entry_id(upload_of(m), mainfile(m)) for m in ids}
+    # every id is checked before anything is written or deleted
+    folders = [run.material_dir(m) for m in ids]
+    upload_id, entry_ids = run.upload_id, _entry_ids(run)
+    # only what this run found entries of: the stores may know a material from
+    # an earlier run, but its entries may not be public or may be gone
     archives = {m: EntryArchive(metadata=EntryMetadata(
-        entry_id=entry_ids[m], upload_id=upload_of(m), mainfile=mainfile(m)))
-        for m in ids}
+        entry_id=entry_ids[m], upload_id=upload_id, mainfile=mainfile(m)))
+        for m in ids if m in entry_ids}
     run_options = _run_options(ep)
     settings = run_options.settings(run.config()["run"])
-    result = runner.write_entries(_stores(ep), settings, _make_calc(), archives,
-                                  entry_ids, run_options, _Log(), timer)
-    for m in ids:                                # a retry writes the same set
-        shutil.rmtree(run.archives_group(group_of(m, n_groups)) / m,
-                      ignore_errors=True)
-    by_group: dict = {}
-    for m in result["built"]:
-        by_group.setdefault(group_of(m, n_groups), {})[m] = archives[m]
-    for g, built in sorted(by_group.items()):
-        write_archives(built, run.archives_group(g), own_folder=True)
+    # the entry ids are recorded for later runs by finalize_run, once NOMAD
+    # has processed the entries
+    result = runner.write_entries(_stores(ep, run.account_id), settings, _make_calc(),
+                                  archives, entry_ids, run_options, _Log(), timer,
+                                  record_locations=False)
+    for folder in folders:                       # a retry writes the same set
+        shutil.rmtree(folder, ignore_errors=True)
+    write_archives({m: archives[m] for m in result["built"]}, run.archives_dir,
+                   own_folder=True)
     # materials without a record are in the compute failures already; only
     # one that compute gave a record and that is gone now is new here
-    had_record = set((read_json(run.compute_done(i)) or {}).get("with_record") or ())
     write_jsonl(run.failures_file("entries", i), [
         {"material_id": m, "entry_id": None, "stage": "entries",
-         "reason": "record missing in the store"}
-        for m in result["no_record"] if m in had_record])
+         "reason": "record missing in the store"} for m in result["no_record"]])
+    no_record = sorted(set(ids) - set(result["built"]))
     # the checks normalize applies again (structure_check): counted in
     # result.json, not failures
     checks = {}
@@ -535,193 +543,97 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
         checks[m] = (list(rs.check_problems or []) if rs is not None
                      else ["no resolved structure"])
     write_json(run.entries_done(i), {
-        "built": result["built"], "no_record": result["no_record"],
+        "built": result["built"], "no_record": no_record,
         "check_problems": {m: p for m, p in checks.items() if p}})
     _timed(run, "build_entries_chunk", i, timer, t0)
     log.info("entries written", run_id=run.run_id, chunk=i,
-             n_built=len(result["built"]), n_no_record=len(result["no_record"]))
-    return ChunkOutput(n_materials=len(result["built"]),
-                       n_failed=len(result["no_record"]))
+             n_built=len(result["built"]), n_no_record=len(no_record))
+    return ChunkOutput(n_materials=len(result["built"]), n_failed=len(no_record))
 
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _send_group(run: RunDir, g: int, upload_id: str, uploads, removed) -> dict:
-    """What group g sends: its files that differ from the upload's (the
-    identical ones are removed from the run directory: the upload has them
-    already) and the folders of removed materials the upload still has."""
-    folder = run.archives_group(g)
-    for stray in folder.rglob(".*.tmp"):            # interrupted writes
-        stray.unlink()
-    files = sorted(folder.glob("*/*.archive.json")) if folder.exists() else []
-    changed, n_same = [], 0
-    for path in files:
-        rel = path.relative_to(folder).as_posix()
-        if uploads.raw_file(upload_id, rel) == path.read_bytes():
-            path.unlink()
-            path.parent.rmdir()
-            n_same += 1
-        else:
-            changed.append(rel)
-    n_groups = _n_groups(run)
-    deleted = sorted(m for m in removed if group_of(m, n_groups) == g
-                     and uploads.raw_file(upload_id, mainfile(m)) is not None)
-    return {"n_written": len(files), "n_unchanged": n_same, "n_files": len(changed),
-            "n_deleted": len(deleted), "files": changed, "deleted": deleted}
+def _pack(run: RunDir) -> Path:
+    """The run's entries as one zip file, as NOMAD extracts it into the
+    upload: <material_id>/<material_id>.archive.json."""
+    import zipfile
 
-
-def _request(run: RunDir, g: int, uploads, st: dict, log) -> dict:
-    """Ask NOMAD to process group g's files: marked requested before the
-    call (with the upload's last end of processing, to tell a new one from
-    it), started after it."""
-    upload_id = run.groups()[g]["upload_id"]
-    state = uploads.state(upload_id)
-    st = {**st, "requested": st.get("requested") or _now(),
-          "complete_before": state.complete_epoch}
-    write_json(run.group_processing_file(g), st)
-    folder = run.archives_group(g)
-    uploads.update_and_process(upload_id, str(folder) if st["n_files"] else None,
-                               st["deleted"])
-    st = {**st, "started": _now()}
-    write_json(run.group_processing_file(g), st)
-    log.info("upload group processing started", run_id=run.run_id, group=g,
-             upload_id=upload_id, n_files=st["n_files"], n_deleted=st["n_deleted"])
-    return st
-
-
-def _advance_groups(run: RunDir, ep, log) -> dict:
-    """One step of the processing of the run's upload groups:
-      * a started group whose processing NOMAD has ended is marked finished
-        (with the run's entries NOMAD failed to process);
-      * a group whose chunks are all written is started (_send_group,
-        _request), at most max_parallel_uploads at once, and not while
-        another run is processing its upload; a group with nothing to send
-        is finished at once.
-    Every state is in processing/<g>.json, so this is idempotent. Returns
-    the counts of the groups by state."""
-    uploads = _uploads()
-    groups = run.groups()
-    built = {i for i in range(run.n_chunks) if run.entries_done(i).exists()}
-    removed = set(read_json(run.removed_file, []))
-    states = {g: read_json(run.group_processing_file(g)) or {} for g in groups}
-    for g, old in states.items():
-        if not old.get("requested") or old.get("finished"):
-            continue
-        upload_id = groups[g]["upload_id"]
-        state = uploads.state(upload_id)
-        ran = state.complete_epoch != old["complete_before"]
-        if not old.get("started"):
-            # crashed around the request: started if NOMAD has it, else again
-            if state.processing or ran:
-                states[g] = {**old, "started": _now()}
-                write_json(run.group_processing_file(g), states[g])
-            else:
-                states[g] = _request(run, g, uploads, old, log)
-            continue
-        if state.processing or not ran:
-            continue
-        failed = state.status == "FAILURE"
-        sent = set(old["files"])
-        failed_entries = ([e for e in uploads.failed_entries(upload_id)
-                           if e["mainfile"] in sent] if state.n_failed else [])
-        states[g] = {**old, "finished": _now(),
-                     "nomad_complete_time": state.complete_time,
-                     "failed": failed, "failed_entries": failed_entries,
-                     "message": "; ".join(map(str, state.errors)) if failed else ""}
-        write_json(run.group_processing_file(g), states[g])
-        log.info("upload group processed", run_id=run.run_id, group=g,
-                 upload_id=upload_id, failed=failed,
-                 n_failed_entries=len(failed_entries))
-    running = sum(1 for st in states.values()
-                  if st.get("requested") and not st.get("finished"))
-    for g in sorted(groups):
-        st = states[g]
-        if st.get("requested") or running >= ep.max_parallel_uploads:
-            continue
-        if not set(groups[g]["chunks"]) <= built:
-            continue
-        upload_id = groups[g]["upload_id"]
-        if uploads.state(upload_id).processing:     # another run's processing
-            continue
-        st = _send_group(run, g, upload_id, uploads, removed)
-        if not st["n_files"] and not st["deleted"]:
-            st.update(requested=_now(), finished=_now())
-            write_json(run.group_processing_file(g), st)
-        else:
-            st = _request(run, g, uploads, st, log)
-            running += 1
-        states[g] = st
-    finished = [st for st in states.values() if st.get("finished")]
-    return {"n_groups": len(groups), "n_finished": len(finished),
-            "n_running": running, "states": states,
-            "failed": [g for g, st in states.items() if st.get("failed")]}
-
-
-def start_group_processing(data: StartGroupProcessingInput, ep
-                           ) -> GetProcessingStatusOutput:
-    """During the entries phase, after each written chunk: hand the upload
-    groups that are complete now to NOMAD (_advance_groups), so their
-    processing runs while the other entries are written."""
-    run, log, _, _ = _context(data.run_id, ep)
-    progress = _advance_groups(run, ep, log)
-    return GetProcessingStatusOutput(
-        done=False, message=f"{progress['n_finished']}/{progress['n_groups']} "
-                            "upload groups processed")
+    path = run.path / "entries.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for m in run.built():
+            z.write(run.archives_dir / mainfile(m), mainfile(m))
+    return path
 
 
 def start_processing(data: StartProcessingInput, ep) -> GetProcessingStatusOutput:
-    """All entries are written: the processing phase begins (processing.json
-    started). Then as get_processing_status."""
+    """All entries are written: send them to the run's upload, where NOMAD
+    processes them. processing.json is marked requested before the call (with
+    the upload's last end of processing, to tell a new one from it) and
+    started after it, so that a retry after a crash in between does not send
+    them twice. Then as get_processing_status."""
     run, log, _, _ = _context(data.run_id, ep)
     proc = read_json(run.processing_file) or {}
     if not proc.get("started"):
-        write_json(run.processing_file, {"started": _now(),
-                                         "started_epoch": time.time(),
-                                         "n_groups": len(run.groups())})
-        log.info("upload processing phase started", run_id=run.run_id,
-                 n_groups=len(run.groups()))
+        n_entries = len(run.built())
+        if not n_entries:                # nothing to send: the upload stays empty
+            write_json(run.processing_file, {
+                "started": _now(), "finished": _now(), "failed": False,
+                "n_entries": 0, "failed_entries": [], "message": "no entries"})
+            return get_processing_status._impl(
+                GetProcessingStatusInput(run_id=data.run_id), ep)
+        uploads, upload_id = _uploads(ep), run.upload_id
+        state = uploads.state(upload_id)
+        _check_upload(run, state, run.account_id)
+        if not (proc.get("requested") and (
+                state.processing or state.complete_epoch != proc["complete_before"])):
+            archive = _pack(run)
+            proc = {"requested": _now(), "complete_before": state.complete_epoch,
+                    "n_entries": n_entries}
+            write_json(run.processing_file, proc)
+            uploads.add_and_process(data.pat, upload_id, archive)
+            archive.unlink()
+        write_json(run.processing_file, {**proc, "started": _now(),
+                                         "started_epoch": time.time()})
+        log.info("upload processing started", run_id=run.run_id,
+                 upload_id=upload_id, n_entries=n_entries)
     return get_processing_status._impl(GetProcessingStatusInput(
         run_id=data.run_id), ep)
 
 
 def get_processing_status(data: GetProcessingStatusInput, ep
                           ) -> GetProcessingStatusOutput:
-    """Advance the upload groups (_advance_groups); done when every group is
-    finished: processing.json gets the totals. While not done, ``wait_s``
-    says when to check again (_next_wait)."""
+    """Done when NOMAD has ended the processing of the run's upload:
+    processing.json gets the outcome, with the entries NOMAD failed to
+    process. While not done, ``wait_s`` says when to check again
+    (_next_wait)."""
     run, log, _, _ = _context(data.run_id, ep)
     proc = read_json(run.processing_file) or {}
     if not proc.get("started"):
         return GetProcessingStatusOutput(done=False, message="not started")
-    if proc.get("finished"):
-        return GetProcessingStatusOutput(
-            done=True, failed=bool(proc.get("failed")),
-            n_entries=proc.get("n_entries", 0), message=proc.get("message", ""))
-    progress = _advance_groups(run, ep, log)
-    states = progress["states"].values()
-    n_sent = sum(st.get("n_files", 0) for st in states)
-    done = progress["n_finished"] == progress["n_groups"]
-    failed = bool(progress["failed"])
-    message = "; ".join(f"group {g}: {progress['states'][g].get('message')}"
-                        for g in progress["failed"])
-    if done:
-        ends = [st["nomad_complete_time"] for st in states
-                if st.get("nomad_complete_time")]
-        write_json(run.processing_file, {
-            **proc, "finished": _now(), "nomad_complete_time": max(ends, default=""),
-            "failed": failed, "n_entries": n_sent, "n_sent": n_sent,
-            "n_unchanged": sum(st.get("n_unchanged", 0) for st in states),
-            "n_deleted": sum(st.get("n_deleted", 0) for st in states),
-            "n_failed_entries": sum(len(st.get("failed_entries") or [])
-                                    for st in states),
-            "message": message})
+    if not proc.get("finished"):
+        uploads, upload_id = _uploads(ep), run.upload_id
+        state = uploads.state(upload_id)
+        if not state.exists:
+            _check_upload(run, state, run.account_id)
+        if state.processing or state.complete_epoch == proc["complete_before"]:
+            return GetProcessingStatusOutput(
+                done=False, n_entries=proc["n_entries"],
+                message=f"{state.n_processed}/{proc['n_entries']} entries processed",
+                wait_s=_next_wait(proc, ep))
+        failed = state.status == "FAILURE"
+        proc = {**proc, "finished": _now(), "nomad_complete_time": state.complete_time,
+                "failed": failed,
+                "failed_entries": uploads.failed_entries(upload_id)
+                if state.n_failed else [],
+                "message": "; ".join(map(str, state.errors)) if failed else ""}
+        write_json(run.processing_file, proc)
+        log.info("upload processed", run_id=run.run_id, upload_id=upload_id,
+                 failed=failed, n_failed_entries=len(proc["failed_entries"]))
     return GetProcessingStatusOutput(
-        done=done, failed=failed, n_entries=n_sent,
-        message=message or f"{progress['n_finished']}/{progress['n_groups']} "
-                           "upload groups processed",
-        wait_s=0.0 if done else _next_wait(proc, ep))
+        done=True, failed=bool(proc["failed"]), n_entries=proc["n_entries"],
+        message=proc["message"])
 
 
 def _next_wait(proc: dict, ep) -> float:
@@ -737,21 +649,26 @@ def _next_wait(proc: dict, ep) -> float:
 
 
 def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
-    """Merge the failures (with the entries NOMAD failed to process), sum
-    up, write result.json, log the summary."""
+    """Merge the failures (with the entries NOMAD failed to process), record
+    the entry ids of the processed ones (links of later runs), sum up, write
+    result.json, log the summary."""
     run, log, _, _ = _context(data.run_id, ep)
     if run.result_file.exists():
         return MaterialsWorkflowOutput(**read_json(run.result_file)["output"])
     proc = read_json(run.processing_file) or {}
-    failed_entries = [e for g in run.groups()
-                      for e in (read_json(run.group_processing_file(g)) or {}).get(
-                          "failed_entries") or []]
+    failed_entries = proc.get("failed_entries") or []
     if failed_entries:
         write_jsonl(run.failures_file("processing"), [
             {"material_id": Path(e["mainfile"]).name.removesuffix(".archive.json"),
              "entry_id": e["entry_id"], "stage": "processing",
              "reason": "; ".join(e["errors"]) or "processing failed"}
             for e in failed_entries])
+    if not proc.get("failed"):
+        not_there = {e["entry_id"] for e in failed_entries}
+        entry_ids = _entry_ids(run)
+        _stores(ep, run.account_id).entries.put_many(
+            {"material_id": m, "entry_id": entry_ids[m]} for m in run.built()
+            if entry_ids[m] not in not_there)
     failures = []
     for path in sorted((run.path / "failures").glob("*.jsonl")):
         failures += [json.loads(line) for line in path.read_text().splitlines()
@@ -768,10 +685,9 @@ def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
         timing[name] = round(timing.get(name, 0.0)
                              + (read_json(path) or {}).get("seconds", 0.0), 3)
     output = MaterialsWorkflowOutput(
-        run_id=run.run_id, upload_ids=run.upload_ids(),
+        run_id=run.run_id, upload_id=run.upload_id,
         n_materials=sum(c.get("n_materials", 0) for c in computed),
         n_entries=sum(len(b.get("built", [])) for b in built),
-        n_sent=int(proc.get("n_sent") or 0), n_deleted=int(proc.get("n_deleted") or 0),
         n_failed_entries=len(failed_entries),
         n_failures=len(failures), failures_file=str(run.all_failures))
     from nomad_materials.data_processing.materials_db.structure_check import (
@@ -800,15 +716,13 @@ def finalize_run(data: FinalizeRunInput, ep) -> MaterialsWorkflowOutput:
 
 # the plain functions, then the Temporal activities made from them
 for _fn in (prepare_run, fetch_chunk, compute_chunk, compute_neighbors,
-            compute_graph_stats, create_upload, build_entries_chunk,
-            start_group_processing, start_processing, get_processing_status,
-            finalize_run):
+            compute_graph_stats, build_entries_chunk, start_processing,
+            get_processing_status, finalize_run):
     _act = _defn(_fn)
     _act._impl = _fn          # the plain function (data, ep)
     globals()[_fn.__name__] = _act
 
 # the activities registered on the CPU worker
 ACTIVITIES: list = [prepare_run, fetch_chunk, compute_chunk, compute_neighbors,
-                    compute_graph_stats, create_upload, build_entries_chunk,
-                    start_group_processing, start_processing,
+                    compute_graph_stats, build_entries_chunk, start_processing,
                     get_processing_status, finalize_run]

@@ -5,11 +5,13 @@ continue-as-new, polling, non-retryable errors, resuming a failed run."""
 
 import asyncio
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 pytest.importorskip('temporalio')
+from nomad_fakes import PAT  # noqa: E402
 from temporalio.api.enums.v1 import EventType  # noqa: E402
 from temporalio.client import WorkflowFailureError  # noqa: E402
 from temporalio.contrib.pydantic import pydantic_data_converter  # noqa: E402
@@ -18,6 +20,7 @@ from temporalio.testing import WorkflowEnvironment  # noqa: E402
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker  # noqa: E402
 
 from nomad_materials.actions.materials import activities as A  # noqa: E402
+from nomad_materials.actions.materials import workflows as W  # noqa: E402
 from nomad_materials.actions.materials.models import (  # noqa: E402
     MaterialsWorkflowInput,
 )
@@ -28,9 +31,10 @@ from nomad_materials.actions.materials.workflows import (  # noqa: E402
 pytestmark = pytest.mark.slow  # worker processes / Temporal test server
 
 QUEUE = 'materials-test'
+USER = '00000000-0000-4000-8000-000000000001'
 
 
-def run_workflow(data, workflow_id='wf-1', extra=None, sandbox=True):
+def run_workflow(data, workflow_id='wf-1', extra=None, sandbox=True, number=True):
     """Start the workflow, wait for it; returns (result or exception,
     [history events of every run in the continue-as-new chain])."""
 
@@ -53,7 +57,7 @@ def run_workflow(data, workflow_id='wf-1', extra=None, sandbox=True):
                     handle = await env.client.start_workflow(
                         MaterialsWorkflow.run,
                         inp,
-                        id=f'{workflow_id}-{i}',
+                        id=f'{workflow_id}-{i}' if number else workflow_id,
                         task_queue=QUEUE,
                     )
                     try:
@@ -91,8 +95,8 @@ async def _chain_events(client, handle):
 
 
 def inp(**kw):
-    kw.setdefault('material_ids', ['Q', 'R'])
-    return MaterialsWorkflowInput(user_id='u1', max_per_material=5, **kw)
+    kw = {'user_id': 'u1', 'pat': PAT, 'material_ids': ['Q', 'R'], **kw}
+    return MaterialsWorkflowInput(max_per_material=5, **kw)
 
 
 def run_ids(root):
@@ -101,7 +105,7 @@ def run_ids(root):
 
 def archives(root, run_id):
     d = root / 'materials' / 'runs' / run_id / 'archives'
-    return sorted(str(p.relative_to(d)) for p in d.glob('*/*/*.archive.json'))
+    return sorted(str(p.relative_to(d)) for p in d.glob('*/*.archive.json'))
 
 
 # --------------------------------------------------------------------------- #
@@ -111,10 +115,10 @@ def test_whole_run_with_parallel_chunks_and_polling(env, tmp_path, max_parallel)
     [(out, _)] = run_workflow(inp())
     assert out.n_materials == 2 and out.n_entries == 2 and out.n_failures == 0
     (run_id,) = run_ids(tmp_path)
-    assert out.run_id == run_id and out.upload_ids == uploads.created
+    assert out.run_id == run_id and [out.upload_id] == uploads.created
     assert archives(tmp_path, run_id) == [
-        'group-00000/Q/Q.archive.json',
-        'group-00000/R/R.archive.json',
+        'Q/Q.archive.json',
+        'R/R.archive.json',
     ]
     assert uploads.processed == uploads.created  # processed once
 
@@ -135,7 +139,7 @@ def test_continues_as_new_and_finishes(env, tmp_path):
 def test_unknown_run_is_not_retried(env, tmp_path):
     env(tmp_path)
     [(err, _)] = run_workflow(
-        MaterialsWorkflowInput(user_id='u1', resume_run_id='nope')
+        MaterialsWorkflowInput(user_id='u1', pat=PAT, resume_run_id='nope')
     )
     assert isinstance(err, WorkflowFailureError)
     cause = err.cause.cause  # activity error -> its cause
@@ -158,56 +162,42 @@ def test_failed_run_is_resumed_by_its_run_id(env, tmp_path, monkeypatch):
     (run_id,) = run_ids(tmp_path)
     monkeypatch.setattr(A, 'make_client', lambda ro, cfg, ep: FakeClient())
     [(out, _)] = run_workflow(
-        MaterialsWorkflowInput(user_id='u1', resume_run_id=run_id), workflow_id='wf-2'
+        MaterialsWorkflowInput(user_id='u1', pat=PAT, resume_run_id=run_id),
+        workflow_id='wf-2',
     )
     assert out.run_id == run_id and out.n_entries == 2
     assert run_ids(tmp_path) == [run_id]
     assert archives(tmp_path, run_id) == [
-        'group-00000/Q/Q.archive.json',
-        'group-00000/R/R.archive.json',
+        'Q/Q.archive.json',
+        'R/R.archive.json',
     ]
 
 
-def test_groups_go_to_nomad_while_entries_are_written(env, tmp_path):
-    """Two upload groups, one chunk each: the first group is sent after the
-    first chunk is written (start_group_processing), before the processing
-    phase; both are processed once."""
-    from nomad_materials.actions.materials.run_state import group_of
-
-    n = 8
-    assert group_of('Q', n) != group_of('R', n)
-    uploads = env(tmp_path, upload_groups=n)
-    [(out, events)] = run_workflow(inp())
-    assert out.n_entries == 2 and out.n_sent == 2
-    assert sorted(uploads.processed) == sorted(uploads.created)
-    assert len(uploads.created) == 2
-    (run_id,) = run_ids(tmp_path)
-    proc = tmp_path / 'materials' / 'runs' / run_id / 'processing'
-    first = json.loads(sorted(proc.glob('*.json'))[0].read_text())
-    phase = json.loads((proc.parent / 'processing.json').read_text())
-    assert first['requested'] <= phase['started']
-
-
-def test_failed_upload_processing_fails_the_run_after_finalizing(env, tmp_path):
-    uploads = env(tmp_path)
-    real = uploads.update_and_process
-
-    def fail(upload_id, directory, delete):
-        real(upload_id, directory, delete)
-        uploads.ends += 1
-        uploads.uploads[upload_id].update(processing=False, status='FAILURE',
-                                          complete_epoch=uploads.ends)
-
-    uploads.update_and_process = fail
-    [(err, _)] = run_workflow(inp())
+def test_a_run_is_named_and_resumed_by_the_id_of_its_action(env, tmp_path, monkeypatch):
+    """NOMAD shows <action id>-<user id>-<uuid>: the uuid is the run_id, and
+    the whole id can be pasted to resume the run, here after the processing
+    of its upload failed. The entries go into the same upload."""
+    ids = [f'{W.WORKFLOW_NAME}-{USER}-{uuid.uuid4()}' for _ in range(3)]
+    uploads = env(tmp_path, users=[USER])
+    uploads.fail = True
+    [(err, _)] = run_workflow(inp(user_id=USER), workflow_id=ids[0], number=False)
     assert isinstance(err, WorkflowFailureError)
     assert isinstance(err.cause, ApplicationError)
     assert err.cause.type == 'UploadProcessingFailed'
-    (run_id,) = run_ids(tmp_path)
+    run_id = ids[0][-36:]
+    assert run_ids(tmp_path) == [run_id]
     result = json.loads(
         (tmp_path / 'materials' / 'runs' / run_id / 'result.json').read_text()
     )
     assert result['processing']['failed'] is True
+    uploads.fail = False
+    for resumed, action in ((ids[0], ids[1]), (ids[1], ids[2])):
+        [(out, _)] = run_workflow(MaterialsWorkflowInput(
+            user_id=USER, pat=PAT, resume_run_id=resumed),
+            workflow_id=action, number=False)
+        assert out.run_id == run_id and out.n_entries == 2
+    assert uploads.created == ['upload-1']
+    assert uploads.processed == ['upload-1'] * 2         # the failed one, once more
 
 
 def test_a_bug_in_the_workflow_fails_the_run_instead_of_hanging(
@@ -216,8 +206,6 @@ def test_a_bug_in_the_workflow_fails_the_run_instead_of_hanging(
     """failure_exception_types: an error in the workflow code (not in an
     activity) fails the run at once. Without the sandbox, which would import
     its own copy of the workflow module and miss the injected bug."""
-    from nomad_materials.actions.materials import workflows as W
-
     async def broken(pending, at_most):
         raise AttributeError('a bug')
 

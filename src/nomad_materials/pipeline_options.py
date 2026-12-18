@@ -51,9 +51,10 @@ class PipelineOptions(BaseModel):
         'auto',
         description="Where the material entries are read from: 'oasis' (this "
                     "NOMAD installation's own entries, read internally: no HTTP, "
-                    "unpublished entries included), 'api' (the NOMAD API in "
-                    "'api'), 'local' (the folder in 'data_dir'), or 'auto' "
-                    "('local' if data_dir is set, else 'api').",
+                    "published entries without embargo only), 'api' (the NOMAD "
+                    "API in 'api', public entries only), 'local' (the folder in "
+                    "'data_dir'), or 'auto' ('local' if data_dir is set, else "
+                    "'api').",
     )
     api: str | None = Field(
         None,
@@ -69,12 +70,10 @@ class PipelineOptions(BaseModel):
     )
     cache_dir: str | None = Field(
         None,
-        description='Shared directory for the MBTR feature store and the '
-                    'materials registry of ALL *.materials.json files, plus the '
-                    'fetched archives per file. Needed for nearest neighbors '
-                    'across files: must be one directory every processing worker '
-                    'can reach. Unset = neighbors only within the same file, and '
-                    'everything is recomputed on every processing.',
+        description='Directory of the stores shared by all runs. The action '
+                    'has a default for it (its entry point). In a script '
+                    '(runner.run_materials) unset = neighbors only within the '
+                    'same run, and everything is recomputed.',
     )
     k: int = Field(
         KNN_K,

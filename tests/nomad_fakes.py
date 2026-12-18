@@ -19,6 +19,9 @@ import numpy as np
 import scipy.sparse as sp
 from ase.build import bulk
 
+# a personal access token as the action takes it
+PAT = 'nomad_pat_FAKE'
+
 A_SI = 5.47                              # Angstrom
 MATERIALS = {"Q": ["q1", "q2"], "R": ["r1", "r2"]}
 SOURCE = {"Q": "nomad", "R": "matid"}

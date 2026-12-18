@@ -46,7 +46,10 @@ ENTRIES = {
     "e1": ("u1", "mA", AIMS), "e2": ("u1", "mA", AIMS), "e3": ("u2", "mB", AIMS),
     "e4": ("u2", "mB", AIMS), "e5": ("u3", "mA", AIMS), "e9": ("u9", "mA", OWN),
     "e8": ("u8", "mB", ARCHIVE_JSON),
+    "e6": ("u6", "mA", AIMS), "e7": ("u7", "mC", AIMS),
 }
+# entries only their owners may see: in an unpublished upload, under embargo
+PRIVATE = {"e6", "e7"}
 ENTRY_TYPES = {"e8": "MaterialsEntry", "e9": "MaterialsEntry"}
 NO_ARCHIVE = {"e4"}          # parse failed: in the index, no archive
 
@@ -64,12 +67,14 @@ def nomad(monkeypatch, tmp_path):
     monkeypatch.setattr(nomad.infrastructure, "elastic_client", object())
     monkeypatch.setattr(nomad.infrastructure, "mongo_client", object())
     monkeypatch.setattr(config.fs, "working_directory", str(tmp_path))
-    calls = SimpleNamespace(searches=[], read_cwd=[], closed=[], reader_users=[])
+    calls = SimpleNamespace(searches=[], read=[], read_cwd=[], closed=[],
+                            reader_users=[])
 
-    def search(owner, user_id, query, pagination, required):
+    def search(owner, query, pagination, required):
         q = query                           # the API query model: a dict
         calls.searches.append((owner, q, pagination.page_size))
-        ids = sorted(ENTRIES)
+        # as NOMAD: owner None (its own code only) sees everything
+        ids = sorted(e for e in ENTRIES if owner is None or e not in PRIVATE)
         for key, value in q.items():
             want = set(value["any"] if isinstance(value, dict) else
                        getattr(value, "op", value))
@@ -101,6 +106,7 @@ def nomad(monkeypatch, tmp_path):
             calls.read_cwd.append(os.getcwd())
             if eid in NO_ARCHIVE:
                 raise KeyError(eid)
+            calls.read.append(eid)
             uid, mid, _ = ENTRIES[eid]
             data = _archive(eid, uid, mid)
 
@@ -140,7 +146,7 @@ def test_the_index_pages_through_all_hits_and_skips_materials_entries(nomad):
     assert got == [("e1", "mA"), ("e2", "mA"), ("e3", "mB"), ("e4", "mB"),
                    ("e5", "mA")]           # e8, e9 (MaterialsEntry) left out
     assert src.n_requests == 4                        # 7 hits, pages of 2
-    assert all(owner is None for owner, _, _ in nomad.searches)
+    assert {owner for owner, _, _ in nomad.searches} == {"public"}
 
 
 def test_archives_come_back_pruned_in_order_without_missing_ones(nomad, tmp_path):
@@ -161,22 +167,28 @@ def test_archives_come_back_pruned_in_order_without_missing_ones(nomad, tmp_path
     assert sorted(nomad.closed) == ["u1", "u2", "u3"]
 
 
-@pytest.mark.parametrize(("owner", "user_id", "expected"), [
-    (None, None, "admin"), ("user", "u1", "u1"), ("public", None, None)])
-def test_archives_are_read_as_a_user_with_access(nomad, owner, user_id, expected):
-    """RequiredReader checks upload access while it resolves m_def: with no
-    user it refuses every unpublished upload (HTTP 401), so owner=None, which
-    sees every entry, reads as the admin user."""
-    from nomad.config import config
+def test_only_public_entries_are_read(nomad):
+    """Neither listed nor read, also when asked for by id: entries of
+    unpublished uploads and entries under embargo. What is computed from an
+    entry goes into uploads of other accounts."""
+    src = NomadInternalSource()
+    found = dict(src.iter_index(
+        {"results.material.material_id": {"any": ["mA", "mB", "mC"]}}))
+    assert found and not PRIVATE & set(found) and "mC" not in found.values()
+    assert [h["entry_id"] for h in src.fetch_archives(["e6", "e1", "e7"])] == ["e1"]
+    assert nomad.read == ["e1"] and nomad.closed == ["u1"]
+    assert {owner for owner, _, _ in nomad.searches} == {"public"}
+    assert nomad.reader_users == [None]          # no user: NOMAD's own check, too
 
-    NomadInternalSource(owner=owner, user_id=user_id).fetch_archives(["e1"])
-    (user,) = nomad.reader_users
-    if expected is None:
-        assert user is None
-    elif expected == "admin":
-        assert user.user_id == config.services.admin_user_id and user.is_admin
-    else:
-        assert user.user_id == expected and not user.is_admin
+
+@pytest.mark.parametrize("option", ["owner", "user_id"])
+def test_no_option_shows_more_than_public_entries(nomad, option):
+    from nomad_materials.actions.materials import MaterialsActionEntryPoint
+
+    with pytest.raises(TypeError):
+        NomadInternalSource(**{option: "u1"})
+    assert not {"owner", "user_id", "oasis_owner"} & set(
+        MaterialsActionEntryPoint.model_fields)
 
 
 def test_one_archive_read_per_entry_includes_the_last_system(nomad):

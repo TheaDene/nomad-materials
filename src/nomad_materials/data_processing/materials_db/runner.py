@@ -205,14 +205,14 @@ def warn_ignored_settings(cfg: dict, options: RunOptions, warn, timer):
              "lists and kNN quantities use the same k")
 
 
-def lists_to_compute(root, settings, report, stale, log, timer) -> set:
+def lists_to_compute(root, settings, report, log, timer) -> set:
     """Materials of this run whose neighbour list must be computed now.
 
     After a full run over all materials (graph_stats.py), its lists are
     kept: same k, and the material's record not rebuilt since (a changed
     MBTR always comes with a rebuilt record). Their entries then carry
     knn_built == knn_graph_built. Everything else is computed against
-    the current pool, plus the lists the pruning invalidated."""
+    the current pool."""
     ids = set(report.get("with_mbtr") or ())
     full = (root.graph_stats_meta(report["descriptor_hash"]).get("built")
             if ids and report.get("descriptor_hash") else None)
@@ -229,35 +229,7 @@ def lists_to_compute(root, settings, report, stale, log, timer) -> set:
         if keep:
             log(f"{len(keep)} neighbour lists kept from the full run of {full}")
     timer.counts["neighbour_lists_from_full_run"] = len(keep)
-    return (ids - keep) | set(stale)
-
-
-def prune(root, settings, ids, client, make_calc, log, warn, timer, *,
-          removed: set | None = None) -> set:
-    """Remove materials whose entry was deleted from the shared stores
-    (maintenance.orphaned_materials); returns the materials whose
-    neighbour lists must be recomputed, and adds the removed ones to
-    ``removed`` (if given). Needs a client that can see the installation's
-    index (source 'oasis'); otherwise nothing is pruned."""
-    from .maintenance import orphaned_materials, prune_materials
-
-    exists = getattr(client, "existing_entries", None)
-    if exists is None:
-        return set()
-    with timer.stage("prune") as t:
-        orphans = orphaned_materials(root, ids, exists)
-        stale = prune_materials(root, settings, orphans, make_calc=make_calc)
-        if removed is not None:
-            removed.update(orphans)
-        t.update(n_pruned=len(orphans), n_stale_neighbour_lists=len(stale))
-    if orphans:
-        timer.count_warning("materials pruned from the shared stores")
-        warn(f"removed {len(orphans)} material(s) whose entry no longer exists "
-             f"from the shared stores: "
-             f"{', '.join(sorted(orphans)[:MAX_SHOWN_IDS])}"
-             + (" ..." if len(orphans) > MAX_SHOWN_IDS else "")
-             + f"; recomputing {len(stale)} neighbour list(s) that named them")
-    return stale
+    return ids - keep
 
 
 def request_totals(timer) -> Callable:
@@ -277,14 +249,15 @@ def request_totals(timer) -> Callable:
 
 
 def write_entries(root, settings, make_calc, archives, entry_ids, options, logger,
-                  timer):
+                  timer, *, record_locations: bool = True):
     """entries.build_entries into ``archives`` ({material_id: archive}), with
     a warning per material that has no record."""
     from .entries import build_entries
 
     result = build_entries(root, settings, archives, entry_ids=entry_ids,
                            make_calc=make_calc, url_of=entry_url_of(options.entry_url),
-                           logger=logger, timer=timer)
+                           logger=logger, timer=timer,
+                           record_locations=record_locations)
     for mid in result["no_record"]:
         timer.count_warning("no usable entries for material_id")
         if logger is not None:
@@ -346,8 +319,6 @@ def run_materials(options: RunOptions, cfg: dict, *, key: str,
         if hasattr(client, "on_request"):
             client.on_request = request_totals(timer)
         root = MaterialsRoot(shared or Path(work) / "stores")
-        stale = prune(root, settings, ids, client, make_calc, log, warn,
-                      timer) if shared else set()
         report = process_materials(
             client, ids, root, settings, work=Path(work), make_calc=make_calc,
             source=(getattr(client, "source", None) or cfg.get("api")
@@ -359,7 +330,7 @@ def run_materials(options: RunOptions, cfg: dict, *, key: str,
                  f"folder (download them first): "
                  f"{', '.join(not_downloaded[:MAX_SHOWN_IDS])}"
                  + (" ..." if len(not_downloaded) > MAX_SHOWN_IDS else ""))
-        query = lists_to_compute(root, settings, report, stale, log, timer)
+        query = lists_to_compute(root, settings, report, log, timer)
         if query:
             nb_report = compute_neighbours(
                 root, settings, query_ids=query,
