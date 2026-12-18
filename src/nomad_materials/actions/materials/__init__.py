@@ -30,10 +30,11 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
     )
     cache_dir: str | None = Field(
         None,
-        description='Shared directory for the MBTR feature store, the materials '
-                    'stores and the fetched archives of ALL runs. Must be one '
-                    'directory every CPU worker can reach. Unset: '
-                    '<action artifacts dir>/materials/stores.',
+        description='Directory of the stores shared by ALL runs (records, '
+                    'MBTRs, neighbor lists, entry ids). Normally left unset: '
+                    'materials/stores in NOMAD\'s folder for action artifacts '
+                    '(action_artifacts_dir). Set it to keep them elsewhere, e.g. '
+                    'on a larger disk; every CPU worker must reach it.',
     )
     graph_stats: bool = Field(
         True,

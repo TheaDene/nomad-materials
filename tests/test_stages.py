@@ -333,8 +333,7 @@ def test_orphaned_materials_are_pruned_and_lists_naming_them_recomputed(tmp_path
                           if m != "m002")
     exists = {f"e-{m}" for m in ids[2:]}
 
-    orphans = orphaned_materials(root, keep=["m003"],
-                                 entry_exists=lambda es: exists & set(es))
+    orphans = orphaned_materials(root, entry_exists=lambda es: exists & set(es))
     assert orphans == {"m000", "m001"}
     named = {m for m, r in _nb(root.root, settings).items()
              if m not in orphans and any(n[0] in orphans for n in r["neighbours"])}
@@ -353,7 +352,103 @@ def test_orphaned_materials_are_pruned_and_lists_naming_them_recomputed(tmp_path
 def test_nothing_is_pruned_when_every_entry_exists(tmp_path):
     root = MaterialsRoot(tmp_path / "r")
     root.entries.put_many([{"material_id": "a", "entry_id": "e-a"}])
-    assert orphaned_materials(root, keep=[], entry_exists=set) == set()
+    assert orphaned_materials(root, entry_exists=set) == set()
+
+
+@pytest.fixture
+def pruned_store(tmp_path, monkeypatch):
+    """The stores of an installation and NOMAD's entries: two accounts; m000
+    and m001 have no entry left, m002 one of one account, m003 none recorded.
+    Returns (root, run): run(*args) calls the command, as configured there."""
+    from types import SimpleNamespace
+
+    from nomad_materials.actions.materials import activities as A
+    from nomad_materials.data_processing.materials_db import maintenance, neighbours
+
+    root = MaterialsRoot(tmp_path / "stores")
+    _, ids = _random_store(root.root, n=12)
+    settings = MaterialsSettings(k=3)
+    compute_neighbours(root, settings, make_calc=FakeCalc, log=lambda m: None)
+    root.records.put_many({"material_id": m} for m in ids)
+    for account in ("a", "b"):
+        MaterialsRoot(root.root, account).entries.put_many(
+            {"material_id": m, "entry_id": f"{account}-{m}"} for m in ids
+            if m != "m003")
+    there = {f"{a}-{m}" for a in "ab" for m in ids[3:]} | {"b-m002"}
+    monkeypatch.setattr(maintenance, "_entries_in_nomad",
+                        lambda entry_ids: there & set(entry_ids))
+    real = neighbours._calc
+    monkeypatch.setattr(neighbours, "_calc", lambda mc, st: real(mc or FakeCalc, st))
+    options = SimpleNamespace(cache_dir=str(root.root),
+                              model_dump=lambda: {"k": 3, "species": "all"})
+    monkeypatch.setattr(A, "load_options", lambda: options)
+    return root, lambda *args: maintenance.main(list(args))
+
+
+def _files(root):
+    return {str(p): p.read_bytes() for p in root.root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.usefixtures("fake_width")
+def test_the_prune_command_shows_first_and_removes_when_told(pruned_store, capsys):
+    root, run = pruned_store
+    before = _files(root)
+    run("--prune")                       # the stores of the installation
+    out = capsys.readouterr().out
+    assert "2 of 11" in out and "m000, m001" in out and "--apply" in out
+    assert str(root.root) in out
+    assert _files(root) == before
+
+    run(str(root.root), "--prune", "--apply")
+    assert "removed" in capsys.readouterr().out
+    gone, everything = {"m000", "m001"}, {f"m{i:03d}" for i in range(12)}
+    lists = root.neighbours(FakeCalc.hash).latest()
+    assert set(root.records.latest()) == set(lists) == everything - gone
+    for store in root.all_entries():
+        assert not gone & set(store.latest())
+    # the lists are those of a complete new build
+    found = {m: r["neighbours"] for m, r in lists.items()}
+    compute_neighbours(root, MaterialsSettings(k=3), make_calc=FakeCalc,
+                       log=lambda m: None)
+    assert found == {m: r["neighbours"] for m, r in
+                     root.neighbours(FakeCalc.hash).latest().items()}
+    run("--prune")
+    assert "nothing to remove" in capsys.readouterr().out
+
+
+def test_the_maintenance_command_refuses_a_folder_without_stores(tmp_path, capsys):
+    """NOMAD's default paths are relative: started elsewhere, the command
+    would look into an empty folder and report that all is well."""
+    from nomad_materials.data_processing.materials_db import maintenance
+
+    for args in ([], ["--prune"]):
+        with pytest.raises(SystemExit):
+            maintenance.main([str(tmp_path / "elsewhere"), *args])
+        assert "no stores" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(SystemExit):
+        maintenance.main([str(tmp_path), "--apply"])      # only with --prune
+
+
+@pytest.mark.slow
+def test_the_maintenance_command_finds_the_stores_of_the_installation(tmp_path):
+    """In a process of its own, configured by nomad.yaml only: without
+    cache_dir the stores are in NOMAD's folder for action artifacts."""
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "nomad.yaml").write_text("services: {mode: development}\n")
+    (tmp_path / ".volumes/fs/actions/artifacts/materials/stores/records").mkdir(
+        parents=True)
+    out = subprocess.run(
+        [sys.executable, "-m",
+         "nomad_materials.data_processing.materials_db.maintenance"],
+        cwd=tmp_path, env={**os.environ, "NOMAD_CONFIG": "nomad.yaml"},
+        capture_output=True, text=True, timeout=300, check=False)
+    assert out.returncode == 0, out.stderr[-2000:]
+    stores = tmp_path / ".volumes/fs/actions/artifacts/materials/stores"
+    assert f"stores: {stores}" in out.stdout and "MBTR store:" in out.stdout
 
 
 @pytest.mark.parametrize("bad", ["../x", "/abs", "..", "a/b", "m1\n"])

@@ -149,11 +149,6 @@ class NomadInternalSource:
             out.update({h["entry_id"]: h["upload_id"] for h in page.data})
         return out
 
-    def existing_entries(self, entry_ids: list[str]) -> set[str]:
-        """The entry_ids that are in the search index (maintenance.
-        orphaned_materials: materials whose entry was deleted)."""
-        return set(self._uploads_of(list(entry_ids)))
-
     def _reader(self, required: dict):
         import json
 

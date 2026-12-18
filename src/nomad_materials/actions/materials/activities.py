@@ -75,6 +75,7 @@ def load_options():
     """The action's entry point with this installation's nomad.yaml options."""
     from nomad.config import config
 
+    config.load_plugins()      # done already in a worker, not in a command
     return config.get_plugin_entry_point(ENTRY_POINT_ID)
 
 
@@ -237,11 +238,8 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
     """Before anything else: may the user run the action, and can the PAT do
     what the run needs? New run: check the input, create the run's upload
     (empty: a wrong address or a reached upload limit shows now, not after
-    hours of computing), write the chunks, prune deleted materials from the
-    shared stores, then config.json. Prepared run (resume, retry, continue as
-    new): _resume."""
-    from nomad_materials.data_processing.materials_db import runner
-
+    hours of computing), write the chunks, then config.json. Prepared run
+    (resume, retry, continue as new): _resume."""
     inp, options = data.workflow_input, ep.model_dump()
     _check_user(ep, inp.user_id)
     run, log, timer, t0 = _context(data.run_id, ep)
@@ -260,7 +258,7 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
     settings = run_options.settings(run_config)
     if settings.species == "observed":
         raise RunConfigError("species 'observed' cannot be used for a run")
-    client = make_client(run_options, run_config, ep)
+    make_client(run_options, run_config, ep)     # fails now if it cannot be read
     if not run.upload_file.exists():
         write_json(run.upload_file, {"upload_id": uploads.create(
             inp.pat, account_id, f"Materials run {run.run_id}")})
@@ -268,11 +266,6 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
     chunks = [ids[i:i + ep.chunk_size] for i in range(0, len(ids), ep.chunk_size)]
     for i, chunk in enumerate(chunks):
         write_json(run.chunk_file(i), chunk)
-    # deleted materials out of the shared stores (needs the installation's
-    # index: source 'oasis'); their neighbors' lists are recomputed later
-    stale = runner.prune(_stores(ep, account_id), settings, ids, client,
-                         _make_calc(), log.info, log.warning, timer)
-    write_json(run.stale_file, sorted(stale))
     write_json(run.config_file, {
         "run_id": run.run_id, "user_id": inp.user_id, "account_id": account_id,
         "workflow_id": data.workflow_id, "run": run_config,
@@ -281,8 +274,7 @@ def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
         "n_chunks": len(chunks), "n_material_ids": len(ids),
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     log.info("materials run prepared", run_id=run.run_id, n_material_ids=len(ids),
-             n_chunks=len(chunks), n_pruned_lists=len(stale),
-             upload_id=run.upload_id)
+             n_chunks=len(chunks), upload_id=run.upload_id)
     _timed(run, "prepare_run", None, timer, t0)
     return PrepareRunOutput(run_id=run.run_id, n_chunks=len(chunks),
                             phase="materials", next_chunk=0, schedule=_schedule(ep))
@@ -410,8 +402,7 @@ def compute_chunk(data: ComputeChunkInput, ep) -> ChunkOutput:
 def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
     """Step 2: neighbor lists against all materials in the shared stores.
     With the option graph_stats: the lists of ALL materials, one build (what
-    compute_graph_stats needs); else those of the run's materials and of
-    those the pruning invalidated."""
+    compute_graph_stats needs); else those of the run's materials."""
     from nomad_materials.data_processing.materials_db import runner
     from nomad_materials.data_processing.materials_db.neighbours import (
         compute_neighbours,
@@ -446,7 +437,7 @@ def compute_neighbors(data: ComputeNeighborsInput, ep) -> ChunkOutput:
         query = runner.lists_to_compute(
             root, settings, {"with_mbtr": with_mbtr,
                              "descriptor_hash": next(iter(hashes), None)},
-            read_json(run.stale_file, []), log.info, timer)
+            log.info, timer)
         n_lists = len(query)
         if query:
             nb = compute_neighbours(root, settings, query_ids=query,

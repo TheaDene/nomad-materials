@@ -53,7 +53,6 @@ plugins:
         users: [<user id>]       # who may run the action (NOMAD user ids)
         source: oasis            # this installation; or api (the NOMAD API in `api`),
                                  # local (files downloaded into `data_dir`)
-        cache_dir: /shared/fs/materials-stores   # records, MBTRs, neighbours
         nomad_api_url: http://app:8000/nomad-oasis/api/v1   # see below
         compute_processes: 4
 ```
@@ -69,7 +68,11 @@ reaches it; the upload is written through it. The default is built from
 `services.api_host`, which is usually wrong inside a container. Do not confuse
 it with `api`, where the calculations are read from.
 
-`cache_dir` must be reachable by every CPU worker. All options and their defaults are in
+`cache_dir`, the folder of the results shared by all runs, is normally left
+unset. It is then `materials/stores` in NOMAD's own folder for action artifacts
+(`.volumes/fs/actions/artifacts` by default), which the workers share already.
+Set it to keep the results elsewhere, for example on a larger disk; every CPU
+worker must reach it. All options and their defaults are in
 `src/nomad_materials/actions/materials/__init__.py` and
 `src/nomad_materials/pipeline_options.py`.
 
@@ -106,6 +109,25 @@ running, or if the upload was published or deleted.
 
 **Links** from an entry to similar materials reach the entries of the same run,
 and those of earlier runs of the same account.
+
+## Maintenance
+
+For an administrator, where NOMAD and its `nomad.yaml` are available (e.g. in
+the container of the CPU worker, in NOMAD's working directory), and while no
+materials action is active:
+
+```sh
+# merge the many small files of the shared results (faster reading)
+python -m nomad_materials.data_processing.materials_db.maintenance
+# show the materials whose entry was deleted from NOMAD; --apply removes them
+python -m nomad_materials.data_processing.materials_db.maintenance --prune
+python -m nomad_materials.data_processing.materials_db.maintenance --prune --apply
+```
+
+Runs only add to the shared results. After an upload was deleted, its materials
+can therefore still be listed as similar materials, with a dead link, until they
+are in a run again or pruned. Pruning changes no entry in NOMAD: entries show
+the new lists after the next run with their materials.
 
 ## Code overview
 

@@ -12,7 +12,6 @@ Plain Python (no Temporal), so it can be tested on its own.
       resumes.json             only this file: the action with this id resumed
                                the run {"run_id"}
       chunks/<i>.json          material_ids of chunk i
-      stale.json               neighbor lists invalidated by the pruning
       fetch/<i>/               fetch work directory of chunk i (fetched
                                archives, MatID structures);
       fetch/<i>/fetch.json     fetch result (= chunk i fetched)
@@ -144,10 +143,6 @@ class RunDir:
     @property
     def graph_stats_done(self) -> Path:
         return self.path / "graph_stats.json"
-
-    @property
-    def stale_file(self) -> Path:
-        return self.path / "stale.json"
 
     @property
     def upload_file(self) -> Path:

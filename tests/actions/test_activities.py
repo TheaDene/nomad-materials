@@ -900,6 +900,33 @@ def test_entries_that_are_not_in_nomad_get_no_links(env, tmp_path):
     assert entry('upload-3', 'Q') not in linked(tmp_path, 'run-4')
 
 
+def test_a_run_removes_nothing_from_the_shared_stores(env, tmp_path, monkeypatch):
+    """Also when no entry is found any more (its upload was deleted, or
+    NOMAD's search index is being rebuilt): the results of earlier runs stay.
+    Removing them is up to an administrator (maintenance --prune)."""
+    from nomad_fakes import FakeClient
+
+    from nomad_materials.data_processing.materials_db.layout import MaterialsRoot
+
+    class EmptyIndex(FakeClient):
+        def existing_entries(self, entry_ids):
+            return set()
+
+    uploads = env(tmp_path)
+    run_all(tmp_path, ids=['Q'])
+    uploads.uploads.clear()
+    monkeypatch.setattr(A, 'make_client', lambda ro, cfg, ep: EmptyIndex())
+    run_all(tmp_path, ids=['R'], run='run-2')
+    root = MaterialsRoot(tmp_path / 'stores')
+    assert set(root.records.latest()) == {'Q', 'R'}
+    (neighbours,) = (tmp_path / 'stores').glob('mbtr-*/neighbours')
+    assert set(root.neighbours(neighbours.parent.name[5:]).latest()) == {'Q', 'R'}
+    # nothing of Q is computed again
+    run_all(tmp_path, ids=['Q'], run='run-3')
+    done = json.loads(run_dir(tmp_path, 'run-3').compute_done(0).read_text())
+    assert done['n_mbtr_computed'] == 0
+
+
 # --------------------------------------------------------------------------- #
 # the personal access token
 # --------------------------------------------------------------------------- #

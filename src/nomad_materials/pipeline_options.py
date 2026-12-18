@@ -69,12 +69,10 @@ class PipelineOptions(BaseModel):
     )
     cache_dir: str | None = Field(
         None,
-        description='Shared directory for the MBTR feature store and the '
-                    'materials registry of ALL *.materials.json files, plus the '
-                    'fetched archives per file. Needed for nearest neighbors '
-                    'across files: must be one directory every processing worker '
-                    'can reach. Unset = neighbors only within the same file, and '
-                    'everything is recomputed on every processing.',
+        description='Directory of the stores shared by all runs. The action '
+                    'has a default for it (its entry point). In a script '
+                    '(runner.run_materials) unset = neighbors only within the '
+                    'same run, and everything is recomputed.',
     )
     k: int = Field(
         KNN_K,
