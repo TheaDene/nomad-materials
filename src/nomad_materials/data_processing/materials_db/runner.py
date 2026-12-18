@@ -232,13 +232,11 @@ def lists_to_compute(root, settings, report, stale, log, timer) -> set:
     return (ids - keep) | set(stale)
 
 
-def prune(root, settings, ids, client, make_calc, log, warn, timer, *,
-          removed: set | None = None) -> set:
+def prune(root, settings, ids, client, make_calc, log, warn, timer) -> set:
     """Remove materials whose entry was deleted from the shared stores
     (maintenance.orphaned_materials); returns the materials whose
-    neighbour lists must be recomputed, and adds the removed ones to
-    ``removed`` (if given). Needs a client that can see the installation's
-    index (source 'oasis'); otherwise nothing is pruned."""
+    neighbour lists must be recomputed. Needs a client that can see the
+    installation's index (source 'oasis'); otherwise nothing is pruned."""
     from .maintenance import orphaned_materials, prune_materials
 
     exists = getattr(client, "existing_entries", None)
@@ -247,8 +245,6 @@ def prune(root, settings, ids, client, make_calc, log, warn, timer, *,
     with timer.stage("prune") as t:
         orphans = orphaned_materials(root, ids, exists)
         stale = prune_materials(root, settings, orphans, make_calc=make_calc)
-        if removed is not None:
-            removed.update(orphans)
         t.update(n_pruned=len(orphans), n_stale_neighbour_lists=len(stale))
     if orphans:
         timer.count_warning("materials pruned from the shared stores")
@@ -277,14 +273,15 @@ def request_totals(timer) -> Callable:
 
 
 def write_entries(root, settings, make_calc, archives, entry_ids, options, logger,
-                  timer):
+                  timer, *, record_locations: bool = True):
     """entries.build_entries into ``archives`` ({material_id: archive}), with
     a warning per material that has no record."""
     from .entries import build_entries
 
     result = build_entries(root, settings, archives, entry_ids=entry_ids,
                            make_calc=make_calc, url_of=entry_url_of(options.entry_url),
-                           logger=logger, timer=timer)
+                           logger=logger, timer=timer,
+                           record_locations=record_locations)
     for mid in result["no_record"]:
         timer.count_warning("no usable entries for material_id")
         if logger is not None:

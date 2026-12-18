@@ -16,7 +16,17 @@ reads from the run directory where to continue (``PrepareRunOutput``).
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    SecretStr,
+    StringConstraints,
+    model_validator,
+)
 
 from nomad_materials.data_processing.materials_db.layout import (
     MATERIAL_ID_MAX_LENGTH,
@@ -30,6 +40,40 @@ MaterialId = Annotated[str, StringConstraints(
     max_length=MATERIAL_ID_MAX_LENGTH)]
 # a run_id names a directory: no path separators or dots
 RunId = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
+
+# the end of the id NOMAD gives an action: <action id>-<user id>-<uuid>
+UUID_AT_END = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+PAT_PREFIX = 'nomad_pat_'
+
+
+def run_id_of(workflow_id: str) -> str | None:
+    """The run_id of the run an action starts: the uuid its id ends with."""
+    match = UUID_AT_END.search(workflow_id)
+    return match[0] if match else None
+
+
+def _short_run_id(value):
+    """A run may be named by its action's full id, as NOMAD shows it."""
+    return run_id_of(value.strip()) or value if isinstance(value, str) else value
+
+
+def _check_pat(pat: SecretStr) -> SecretStr:
+    value = pat.get_secret_value().strip()
+    if not value.startswith(PAT_PREFIX):
+        raise ValueError('not a NOMAD personal access token: it has to start '
+                         f'with "{PAT_PREFIX}"')
+    return SecretStr(value)
+
+
+# A personal access token. SecretStr: NOMAD leaves it out of the action input
+# it stores, and it is never printed. Only the JSON of Temporal's payloads
+# (which NOMAD encrypts, except in development mode) carries the value:
+# without the serializer the worker would get '**********'.
+Pat = Annotated[SecretStr, AfterValidator(_check_pat),
+                PlainSerializer(lambda v: v.get_secret_value(), return_type=str,
+                                when_used='json')]
+# for every model with a Pat: an error message must not quote the input
+NO_INPUT_IN_ERRORS = ConfigDict(hide_input_in_errors=True)
 
 # separators between pasted ids: commas and any whitespace (spaces, tabs,
 # newlines)
@@ -67,8 +111,8 @@ Phase = Literal['materials', 'neighbors', 'graph_stats', 'entries', 'processing'
 # --------------------------------------------------------------------------- #
 class BaseWorkflowInput(BaseModel):
     """Base of action inputs (NOMAD Actions docs). The docs' version also
-    requires ``upload_id``; this action creates its upload itself, so there
-    is none to give."""
+    requires ``upload_id``; every run of this action creates its own upload,
+    so there is none to give."""
     user_id: str = Field(
         description='The user who starts the action (filled in by NOMAD).',
     )
@@ -76,8 +120,15 @@ class BaseWorkflowInput(BaseModel):
 
 class MaterialsWorkflowInput(BaseWorkflowInput):
     # a submission with any other key (e.g. a guessed internal field) fails
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', **NO_INPUT_IN_ERRORS)
 
+    pat: Pat = Field(
+        description='Personal access token (PAT) of the NOMAD account that will '
+                    'own the upload and its entries; it may be another account '
+                    'than yours. It needs the scopes uploads:read and '
+                    'uploads:write, and has to stay valid until the run has '
+                    'finished. Also needed to resume a run.',
+    )
     material_ids: list[MaterialId] = Field(
         default_factory=list,
         description='NOMAD material_ids to build Materials entries for, one '
@@ -123,12 +174,14 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
         description="Also draw the neighbors' neighbors in the nearest-neighbor "
                     'figure of each entry.',
     )
-    resume_run_id: RunId | None = Field(
+    resume_run_id: Annotated[RunId | None, BeforeValidator(_short_run_id)] = Field(
         None,
-        description='Continue this earlier run instead of starting a new one. '
-                    'material_ids and settings may be left out; if given, they '
-                    "must be the run's (refused otherwise).",
+        description='Continue this earlier run, in its upload, instead of '
+                    'starting a new one: the id of its action as NOMAD shows '
+                    'it, or the run_id. material_ids and settings may be left '
+                    "out; if given, they must be the run's (refused otherwise).",
     )
+
     @model_validator(mode='after')
     def _ids_or_resume(self):
         """Exactly one id source (material_ids or material_ids_text), unless
@@ -149,7 +202,7 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
 
     def to_config(self) -> dict:
         """The run as a *.materials.json dict (runner.check_config /
-        RunOptions.settings)."""
+        RunOptions.settings). Written to the run directory: never the PAT."""
         return {
             'material_ids': list(self.material_ids),
             'max_per_material': self.max_per_material,
@@ -162,11 +215,9 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
 
 class MaterialsWorkflowOutput(BaseModel):
     run_id: RunId
-    upload_ids: list[str] = Field(default_factory=list)   # the run's upload groups
+    upload_id: str | None = None   # the run's upload
     n_materials: int = 0
-    n_entries: int = 0             # entries the run wrote (changed or not)
-    n_sent: int = 0                # of which changed: sent to NOMAD
-    n_deleted: int = 0             # entries of removed materials, deleted
+    n_entries: int = 0             # entries the run wrote
     n_failed_entries: int = 0      # processed by NOMAD with an error
     n_failures: int = 0
     failures_file: str | None = None
@@ -184,12 +235,13 @@ class ChunkInput(RunInput):
 
 
 class PrepareRunInput(RunInput):
-    """New run: run_id is the new id. Resume: run_id = resume_run_id."""
+    """New run: run_id is the new id. Resume: run_id = resume_run_id.
+    ``workflow_id`` is the action that asks (the same after it continues as
+    new)."""
+    model_config = NO_INPUT_IN_ERRORS
+
+    workflow_id: str = ''
     workflow_input: MaterialsWorkflowInput
-
-
-class CreateUploadInput(RunInput):
-    pass
 
 
 class FetchChunkInput(ChunkInput):
@@ -213,11 +265,9 @@ class BuildEntriesChunkInput(ChunkInput):
 
 
 class StartProcessingInput(RunInput):
-    pass
+    model_config = NO_INPUT_IN_ERRORS
 
-
-class StartGroupProcessingInput(RunInput):
-    pass
+    pat: Pat
 
 
 class GetProcessingStatusInput(RunInput):
@@ -231,11 +281,6 @@ class FinalizeRunInput(RunInput):
 # --------------------------------------------------------------------------- #
 # activity outputs (small: counts and states only)
 # --------------------------------------------------------------------------- #
-class CreateUploadOutput(BaseModel):
-    n_uploads: int = 0             # upload groups of the run
-    n_created: int = 0             # of which new (the others existed already)
-
-
 class ScheduleOptions(BaseModel):
     """How the workflow schedules the activities: the entry point's options,
     passed by prepare_run (the workflow cannot read NOMAD's config; an
@@ -255,7 +300,10 @@ class ScheduleOptions(BaseModel):
 class PrepareRunOutput(BaseModel):
     """The run's size and, for a resumed run, where to continue: the first
     phase not finished and its first chunk not done (read from the done
-    markers in the run directory); and how to schedule the activities."""
+    markers in the run directory); and how to schedule the activities.
+    ``run_id``: the run to work on (the original one when the input named an
+    action that had resumed it)."""
+    run_id: RunId
     n_chunks: int = Field(ge=0)
     resumed: bool = False
     phase: Phase = 'materials'

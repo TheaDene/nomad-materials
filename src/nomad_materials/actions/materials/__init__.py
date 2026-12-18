@@ -2,9 +2,9 @@
 activities, workflows, models}.py; entry point ``materials_action``).
 
 ``MaterialsAction`` runs the materials pipeline (materials_db/runner.py) on a
-Temporal CPU worker and writes one Materials entry per material_id into the
-action's fixed upload groups (run_state.py), shared by all runs. The
-workflow and the activities are imported in ``load()`` only.
+Temporal CPU worker and writes one Materials entry per material_id into one new
+upload per run (uploads.py). The workflow and the activities are imported in
+``load()`` only.
 """
 from nomad.actions import TaskQueue
 from pydantic import Field, model_validator
@@ -46,26 +46,21 @@ class MaterialsActionEntryPoint(PipelineOptions, ActionEntryPoint):
                     'and these quantities stay empty.',
     )
     # --- where the entries go ---------------------------------------------- #
-    upload_groups: int = Field(
-        400, ge=1,
-        description='Number of fixed uploads the entries are spread over, shared '
-                    'by all runs: a material always goes into the same one, at the '
-                    'same path, and keeps its entry id. A run sends only the files '
-                    'that changed; NOMAD processes those and re-indexes the groups '
-                    'that got one (all entries of such a group). Aim at about '
-                    '10,000 materials per group (400 for 4 million). Do not change '
-                    'it later: every material would move to new uploads.',
+    nomad_api_url: str | None = Field(
+        None,
+        description='Address of this NOMAD installation\'s API as the CPU worker '
+                    'reaches it, e.g. http://app:8000/nomad-oasis/api/v1. The '
+                    'upload of a run is created and filled through it, and the '
+                    'personal access token (PAT) is sent to it. Unset: '
+                    'services.api_host, which inside a container is often not '
+                    'the app. ("api" is where the calculations are read from.)',
     )
-    upload_collection: str = Field(
-        'materials',
-        description='Name of the set of upload groups (part of their ids and '
-                    'names). Another name gives a separate set, e.g. for tests.',
-    )
-    max_parallel_uploads: int = Field(
-        4, ge=1,
-        description='Upload groups NOMAD processes at the same time for one run. '
-                    'A group is handed to NOMAD as soon as all its entries are '
-                    'written, while the others are still being built.',
+    min_pat_lifetime_h: float = Field(
+        24.0, ge=0,
+        description='A run is only started or resumed with a personal access '
+                    'token (PAT) that is valid for at least this many hours. '
+                    'One that expires during a run stops it; it can be resumed '
+                    'with a new one.',
     )
     # --- how a run is cut up and scheduled --------------------------------- #
     chunk_size: int = Field(
@@ -185,6 +180,6 @@ materials_action = MaterialsActionEntryPoint(
     name='MaterialsAction',
     description='Runs the materials pipeline for a list of material_ids (entries '
                 'from NOMAD, representative structure, MBTR, nearest neighbors) '
-                'and writes one Materials entry per material_id into fixed upload '
-                'groups (only the entries that changed are processed again).',
+                'and writes one Materials entry per material_id into a new '
+                'upload, owned by the account of the personal access token.',
 )

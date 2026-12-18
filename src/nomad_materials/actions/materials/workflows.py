@@ -2,22 +2,18 @@
 only. Runs in Temporal's workflow sandbox, so it is deterministic and
 imports nothing heavy; all I/O and computation happens in activities.py.
 
-    prepare_run                      new run, or where a resumed run goes on
+    prepare_run                      new run (checks the PAT, creates the
+                                     upload), or where a resumed run goes on
     materials   fetch_chunk          one chunk at a time (shared disk)
                 compute_chunk        up to max_parallel chunks at once, the
                                      next fetch overlapping with them
     neighbors   compute_neighbors    with the option graph_stats: of ALL
                                      materials in the stores
     graph_stats compute_graph_stats  (skipped without the option)
-    entries     create_upload        once: the run's upload groups (also
-                                     records the entry ids)
-                build_entries_chunk  up to max_parallel chunks at once;
-                start_group_processing
-                                     after each: the upload groups whose
-                                     entries are all written go to NOMAD
-    processing  start_processing     then get_processing_status (starting
-                                     the remaining groups) until every
-                                     group is processed, after the wait the
+    entries     build_entries_chunk  up to max_parallel chunks at once
+    processing  start_processing     sends the entries to the run's upload;
+                                     then get_processing_status until NOMAD
+                                     has processed it, after the wait the
                                      last check returned (a tenth of the
                                      processing time so far, within
                                      poll_min_interval_s and poll_interval_s)
@@ -25,9 +21,9 @@ imports nothing heavy; all I/O and computation happens in activities.py.
 
 All state is on disk (the run directory), so the history stays small:
 after ``chunks_per_history`` chunks, or MAX_POLLS_PER_HISTORY status polls,
-the workflow continues as new with ``resume_run_id`` only, and prepare_run
-tells where to go on. A run that failed (attempts exhausted) is resumed by
-starting the action again with its run id.
+the workflow continues as new with ``resume_run_id`` (and the PAT) only, and
+prepare_run tells where to go on. A run that failed (attempts exhausted) or was
+stopped is resumed by starting the action again with the id of its action.
 """
 from datetime import timedelta
 
@@ -42,7 +38,6 @@ with workflow.unsafe.imports_passed_through():
         ComputeChunkInput,
         ComputeGraphStatsInput,
         ComputeNeighborsInput,
-        CreateUploadInput,
         FetchChunkInput,
         FinalizeRunInput,
         GetProcessingStatusInput,
@@ -50,8 +45,8 @@ with workflow.unsafe.imports_passed_through():
         MaterialsWorkflowOutput,
         PrepareRunInput,
         ScheduleOptions,
-        StartGroupProcessingInput,
         StartProcessingInput,
+        run_id_of,
     )
 
 # Temporal workflow type name: the action's entry point id, so that it cannot
@@ -95,14 +90,19 @@ def activity_options(s: ScheduleOptions, *, short: bool = False) -> dict:
 class MaterialsWorkflow:
     @workflow.run
     async def run(self, data: MaterialsWorkflowInput) -> MaterialsWorkflowOutput:
-        # a new run gets a deterministic id (recorded in the history)
-        run_id = data.resume_run_id or str(workflow.uuid4())
+        # a new run is named by the end of its action's id, which the user
+        # sees in NOMAD; else by a deterministic id (recorded in the history)
+        workflow_id = workflow.info().workflow_id
+        run_id = (data.resume_run_id or run_id_of(workflow_id)
+                  or str(workflow.uuid4()))
         # the defaults until prepare_run returns the deployment's options
         prep = await workflow.execute_activity(
             act.prepare_run,
-            PrepareRunInput(run_id=run_id, workflow_input=data),
+            PrepareRunInput(run_id=run_id, workflow_id=workflow_id,
+                            workflow_input=data),
             **activity_options(ScheduleOptions()),
         )
+        run_id = prep.run_id
         s, n = prep.schedule, prep.n_chunks
         phase, next_chunk, budget = prep.phase, prep.next_chunk, s.chunks_per_history
         workflow.logger.info(
@@ -130,30 +130,18 @@ class MaterialsWorkflow:
             )
             phase, next_chunk = 'entries', 0
         if phase == 'entries':
-            await workflow.execute_activity(
-                act.create_upload,
-                CreateUploadInput(run_id=run_id),
-                **activity_options(s, short=True),
-            )
-
-            async def start_groups():
-                await workflow.execute_activity(
-                    act.start_group_processing,
-                    StartGroupProcessingInput(run_id=run_id),
-                    **activity_options(s),
-                )
             next_chunk, budget = await self._chunks(
                 act.build_entries_chunk, BuildEntriesChunkInput, run_id,
-                next_chunk, n, budget, s, after=start_groups)
+                next_chunk, n, budget, s)
             if next_chunk < n:
                 self._continue(data, run_id)
             phase = 'processing'
         failed = None
         if phase == 'processing':
-            # these compare and send whole upload groups: long timeouts
+            # sends all entries of the run: long timeout
             status = await workflow.execute_activity(
                 act.start_processing,
-                StartProcessingInput(run_id=run_id),
+                StartProcessingInput(run_id=run_id, pat=data.pat),
                 **activity_options(s),
             )
             polls = 0
@@ -208,28 +196,19 @@ class MaterialsWorkflow:
             raise
         return i, budget
 
-    async def _chunks(self, activity, model, run_id, start, n, budget, s,
-                      after=None):
+    async def _chunks(self, activity, model, run_id, start, n, budget, s):
         """``activity`` for the chunks from ``start``, up to max_parallel at
-        once; ``after()`` (if given) whenever some of them have finished.
-        Returns (next chunk, budget left), all started work finished."""
+        once. Returns (next chunk, budget left), all started work finished."""
         pending: list = []
         i = start
-
-        async def settle(at_most: int):
-            nonlocal pending
-            before = len(pending)
-            pending = await self._limit(pending, at_most)
-            if after is not None and len(pending) < before:
-                await after()
         try:
             while i < n and budget > 0:
-                await settle(s.max_parallel - 1)
+                pending = await self._limit(pending, s.max_parallel - 1)
                 pending.append(workflow.start_activity(
                     activity, model(run_id=run_id, chunk_index=i),
                     **activity_options(s)))
                 i, budget = i + 1, budget - 1
-            await settle(0)
+            await self._limit(pending, 0)
         except BaseException:
             for handle in pending:
                 handle.cancel()
@@ -249,7 +228,8 @@ class MaterialsWorkflow:
 
     @staticmethod
     def _continue(data: MaterialsWorkflowInput, run_id: str):
-        """Continue as new with the run id only (no material_ids in the
-        history); prepare_run reads where the run goes on."""
+        """Continue as new with the run id and the PAT only (no material_ids
+        in the history); prepare_run reads where the run goes on."""
         workflow.continue_as_new(
-            MaterialsWorkflowInput(user_id=data.user_id, resume_run_id=run_id))
+            MaterialsWorkflowInput(user_id=data.user_id, pat=data.pat,
+                                   resume_run_id=run_id))

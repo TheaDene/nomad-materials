@@ -61,9 +61,10 @@ def compact_stores(root, settings: MaterialsSettings | None = None, *,
     root = root if isinstance(root, MaterialsRoot) else MaterialsRoot(root)
     calc = _calc(make_calc, settings)
     out = {}
-    for name, store in (("records", root.records), ("entries", root.entries),
-                        ("neighbours", root.neighbours(calc.hash))):
-        out[name] = len(store.compact(records_per_shard=records_per_shard))
+    for name, stores in (("records", [root.records]), ("entries", root.all_entries()),
+                         ("neighbours", [root.neighbours(calc.hash)])):
+        out[name] = sum(len(store.compact(records_per_shard=records_per_shard))
+                        for store in stores)
     return out
 
 
@@ -75,17 +76,19 @@ def orphaned_materials(root, keep: Iterable[str],
     report. A material without an entry location is kept: its entry may still
     be being built by another run.
 
-    A material listed by two config files has one location (the last entry
-    built); if that upload is deleted the material is pruned, and comes back
-    when the other upload is processed again."""
+    The location is the newest entry of each account: a material is kept as
+    long as one account's still exists."""
     root = root if isinstance(root, MaterialsRoot) else MaterialsRoot(root)
     keep = set(keep)
-    located = {m: r["entry_id"] for m, r in root.entries.latest().items()
-               if m not in keep and r.get("entry_id")}
+    located: dict[str, set] = {}
+    for store in root.all_entries():
+        for m, r in store.latest().items():
+            if m not in keep and r.get("entry_id"):
+                located.setdefault(m, set()).add(r["entry_id"])
     if not located:
         return set()
-    existing = entry_exists(sorted(set(located.values())))
-    return {m for m, e in located.items() if e not in existing}
+    existing = entry_exists(sorted(set().union(*located.values())))
+    return {m for m, entry_ids in located.items() if not entry_ids & existing}
 
 
 def prune_materials(root, settings: MaterialsSettings | None, remove: Iterable[str],
@@ -107,7 +110,7 @@ def prune_materials(root, settings: MaterialsSettings | None, remove: Iterable[s
     stale = {m for m, r in neighbours.latest().items() if m not in remove
              and any(n[0] in remove for n in r.get("neighbours") or [])}
     generation, tag = new_generation(), new_tag("prune")
-    for store in (root.records, root.entries, neighbours):
+    for store in (root.records, *root.all_entries(), neighbours):
         with store.writer(generation, tag) as w:
             for m in sorted(remove):
                 w.delete(m)

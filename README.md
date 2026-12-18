@@ -18,8 +18,8 @@ A NOMAD Action (Temporal, CPU worker) builds one `MaterialsEntry` per
    nearest neighbours among *all* materials processed so far (cosine
    similarity, k = 10 by default), plus neighbour-graph statistics.
 3. **Entries.** It writes one `<material_id>/<material_id>.archive.json` per
-   material into a fixed set of uploads, and NOMAD processes them with its
-   own archive.json parser.
+   material into one new upload, and NOMAD processes them with its own
+   archive.json parser.
 
 The calculation entries come from the installation itself (`oasis`), the
 NOMAD API (`api`), or a local folder (`local`, written by
@@ -27,16 +27,13 @@ NOMAD API (`api`), or a local folder (`local`, written by
 
 The steps only communicate through shared stores in `cache_dir`: records,
 MBTRs and neighbour lists. These are reused across runs, so a new run
-recomputes only what changed, and NOMAD is sent only the entries that
-changed. Every run keeps its state in a run folder: a failed run is resumed
-by its `run_id`, and a resume is refused if the user, the configuration or
-the deployment options changed.
+recomputes only what changed.
 
 ## What the plugin provides
 
 | Entry point | What it is |
 |---|---|
-| `materials_action` | NOMAD Action (Temporal, CPU worker) that runs the pipeline for a list of `material_id`s and writes one `MaterialsEntry` per material into a fixed set of uploads. Runs can be resumed. |
+| `materials_action` | NOMAD Action (Temporal, CPU worker) that runs the pipeline for a list of `material_id`s and writes one `MaterialsEntry` per material into a new upload. Runs can be resumed. |
 | `nomad_materials_schema` | `MaterialsEntry`: the data model of one material (coverage, symmetry, Wyckoff positions, resolved structure, neighbourhood, neighbour-graph statistics, figures). |
 | `nomad_materials_app` | The **Materials** search app (`/apps/materials`). |
 
@@ -57,8 +54,7 @@ plugins:
         source: oasis            # this installation; or api (the NOMAD API in `api`),
                                  # local (files downloaded into `data_dir`)
         cache_dir: /shared/fs/materials-stores   # records, MBTRs, neighbours
-        upload_groups: 400       # fixed uploads the entries are spread over
-        upload_collection: materials
+        nomad_api_url: http://app:8000/nomad-oasis/api/v1   # see below
         compute_processes: 4
 ```
 
@@ -68,17 +64,54 @@ when they start or resume a run. `groups: [all]` opens it to every logged-in
 user: a run takes a lot of computing time, so only do this on an installation
 where you trust all users.
 
-`cache_dir` must be reachable by every CPU worker. `upload_groups` and
-`upload_collection` determine the upload ids: changing either moves every
-material to new uploads. All options and their defaults are in
+`nomad_api_url` is the address of this installation's own API as the CPU worker
+reaches it; the upload is written through it. The default is built from
+`services.api_host`, which is usually wrong inside a container. Do not confuse
+it with `api`, where the calculations are read from.
+
+`cache_dir` must be reachable by every CPU worker. All options and their defaults are in
 `src/nomad_materials/actions/materials/__init__.py` and
 `src/nomad_materials/pipeline_options.py`.
+
+## Running the action
+
+**One run makes one upload** and puts all its entries there; it never changes
+another upload. To split a long list of materials, start several runs: about
+10,000 materials per run is a sensible size.
+
+**The personal access token (PAT)** given to the action decides which NOMAD
+account owns the upload; it can be another account than the one that starts the
+run. Create it with the scopes `uploads:read` and `uploads:write` only, and let
+it expire after the run will have finished (at least 24 hours from the start,
+option `min_pat_lifetime_h`). It is checked before anything else. It is written
+to no file or log. Temporal's history of the run does contain it, encrypted by
+NOMAD except in development mode (`services.mode: development`): use a
+short-lived one there.
+
+**Unpublished uploads are limited**: NOMAD allows 10 per user by default
+(`services.upload_limit`), and every run makes one. Publish or delete those of
+earlier runs, or raise the limit.
+
+**Running a material again** makes a second entry for it, shown in the
+Materials app next to the first until the older upload is deleted. Its results
+are taken from `cache_dir` where nothing changed.
+
+**Resuming**: a run that failed or was stopped goes on where it was, in the same
+upload, when the action is started with the id of the old action (as NOMAD
+shows it) in `resume_run_id`, and a PAT of the same account. If NOMAD failed to
+process the upload, the entries are sent again. A finished run stays as it is:
+start a new one to get newer data. A resume is refused if the user, the account,
+the configuration or the deployment options changed, if the old action is still
+running, or if the upload was published or deleted.
+
+**Links** from an entry to similar materials reach the entries of the same run,
+and those of earlier runs of the same account.
 
 ## Code overview
 
 1. `src/nomad_materials/actions/materials/workflows.py`: how a run proceeds.
-2. `src/nomad_materials/actions/materials/activities.py`: the steps, resume
-   and the upload groups.
+2. `src/nomad_materials/actions/materials/activities.py`: the steps and
+   resuming; `uploads.py` next to it: the upload and the PAT.
 3. `src/nomad_materials/data_processing/materials_db/layout.py`: the three
    pipeline steps and the stores.
 4. `src/nomad_materials/schema_packages/materials_schema.py`: the data model
@@ -99,8 +132,8 @@ they are skipped when neither is reachable.
 Crash and resume are tested:
 - a run interrupted after any step and resumed gives exactly the same
   entries as an uninterrupted run;
-- crashes in the middle of a chunk, around creating an upload and around
-  starting NOMAD's processing are tested separately;
+- crashes in the middle of a chunk, around creating the upload and around
+  sending the entries are tested separately;
 - a material whose computation hangs is stopped after a timeout, and the
   rest of its chunk carries on.
 
@@ -112,12 +145,12 @@ from local files:
 | Fetch | 66 s | 1.6 s |
 | Compute (records, MBTRs) | 212 s | 1.8 s (all reused) |
 | Build entries | 16 s | 14 s |
-| NOMAD processing | ~4.7 min | none (0 entries sent) |
+| NOMAD processing | ~4.7 min | like the first run (not measured): every run fills a new upload |
 
 ## Known limitations
 
-- **The real NOMAD upload calls** (`actions/materials/uploads.py`) are faked
-  in the tests; they were checked by hand on a local Oasis.
+- **The calls to NOMAD's API** (`actions/materials/uploads.py`) are tested
+  against a fake server only; they were checked by hand on a local NOMAD 2.0.2.
 - **Two runs writing to the same stores at once:** the stores are built for
   it (append-only, newest row wins), but no test covers it.
 - **Uploads are processed one at a time:** on a default NOMAD installation,
@@ -131,6 +164,10 @@ from local files:
 Breaking changes compared with 0.3.0:
 - **The action's users must be selected** in `nomad.yaml`
   ([Configuring the action](#configuring-the-action)).
+- **Every run makes its own upload**, owned by the account of the PAT it is
+  given ([Running the action](#running-the-action)). Uploads made by
+  development versions with `upload_groups` are not touched any more: their
+  owners have to delete them.
 - **The `.db` parser is removed.** Entries are created only by the action.
   Its structure code moved to `materials_db/structure_builder.py`.
 - **The schema is regrouped** into subsections (`coverage`,

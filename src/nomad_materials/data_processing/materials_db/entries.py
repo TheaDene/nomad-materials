@@ -449,10 +449,14 @@ def _neighbour_info(root: MaterialsRoot, store_records: Callable, ids) -> dict:
     return info
 
 
-def node_lookup(root: MaterialsRoot, descriptor_hash: str) -> Callable:
+def node_lookup(root: MaterialsRoot, descriptor_hash: str,
+                entry_ids: dict | None = None) -> Callable:
     """ids -> {material_id: ego_graph.Node} from the stores: the details of
-    neighbours that are not built in this run."""
+    neighbours that are not built here. ``entry_ids``: the entries of this
+    run, before those of earlier runs."""
     from .ego_graph import Node
+
+    entry_ids = entry_ids or {}
 
     def lookup(ids):
         ids = set(ids)
@@ -468,7 +472,7 @@ def node_lookup(root: MaterialsRoot, descriptor_hash: str) -> Callable:
                 space_group_number=sym.get("space_group_number"),
                 n_entries=r.get("n_entries"),
                 elements=tuple(r.get("symbols_elements") or ()),
-                entry_id=(locs.get(m) or {}).get("entry_id"),
+                entry_id=entry_ids.get(m) or (locs.get(m) or {}).get("entry_id"),
                 neighbours=[(n, round(float(c), 6), None)
                             for n, _, c in (nbs.get(m) or {}).get("neighbours") or []])
         return out
@@ -497,11 +501,14 @@ def add_graph_stats(data, stats: dict | None):
 
 def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,  # noqa: PLR0915 - one step-by-step procedure
                   entry_ids: dict | None = None, make_calc: Callable | None = None,
-                  url_of: Callable | None = None, logger=None, timer=None) -> dict:
+                  url_of: Callable | None = None, logger=None, timer=None,
+                  record_locations: bool = True) -> dict:
     """Fill ``archives`` (material_id -> EntryArchive) with the
     MaterialsEntry of each material that has a record, plus its
     nearest-neighbour figure. ``entry_ids``: material_id -> entry_id of the
-    entry in NOMAD (recorded for the figures' links). Returns a report;
+    entry in NOMAD, for the links; also of materials of the same run that are
+    not in ``archives``. With ``record_locations`` those of the built entries
+    are recorded, for the links of later runs. Returns a report;
     ``report["built"]`` lists the materials that got an entry."""
     from .neighbours import _calc
     from .rows import record_row
@@ -565,7 +572,7 @@ def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,  
                 hood.nearest_url = f"{APP_PATH}/{entry_id}"
     with timer.stage("entry_locations") as t:
         locs = [{"material_id": m, "entry_id": entry_ids[m]} for m in sorted(built)
-                if entry_ids.get(m)]
+                if record_locations and entry_ids.get(m)]
         t["n_written"] = root.entries.put_many(locs) if locs else 0
     with timer.stage("ego_graphs") as t:
         try:
@@ -573,7 +580,7 @@ def build_entries(root, settings: MaterialsSettings | None, archives: dict, *,  
             t["n_figures"] = add_ego_graphs(
                 built, k=settings.k, two_hops=settings.ego_graph_two_hops,
                 url_of=url_of, entry_ids=entry_ids,
-                lookup=node_lookup(root, calc.hash))
+                lookup=node_lookup(root, calc.hash, entry_ids))
             if logger is not None:
                 logger.info("nearest-neighbour figures attached",
                             n_figures=t["n_figures"], n_materials=len(built),

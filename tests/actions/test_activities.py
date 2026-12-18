@@ -8,19 +8,21 @@ plain functions: fake NOMAD client (nomad_fakes), fake MBTR, fake uploads.
     one, also after a crash in the middle of a chunk (the MBTRs saved before
     it are reused);
   * resume refuses another user or another configuration;
-  * the upload is created once, also after a crash between choosing its id
-    and creating it; processing is started once, and a group is sent to
-    NOMAD once, also after a crash around the request.
+  * a run has exactly one upload, also after a crash while creating it, and
+    sends its entries once, also after a crash around the request;
+  * the PAT is checked first, and is in no file.
 """
 
 import hashlib
 import json
+import re
 
 import pytest
 
 pytest.importorskip('temporalio')
 pytest.importorskip('nomad')
 pytest.importorskip('matid')
+from nomad_fakes import PAT  # noqa: E402
 from temporalio.exceptions import ApplicationError  # noqa: E402
 
 from nomad_materials.actions.materials import activities as A  # noqa: E402
@@ -29,7 +31,6 @@ from nomad_materials.actions.materials.models import (  # noqa: E402
     ComputeChunkInput,
     ComputeGraphStatsInput,
     ComputeNeighborsInput,
-    CreateUploadInput,
     FetchChunkInput,
     FinalizeRunInput,
     GetProcessingStatusInput,
@@ -37,28 +38,34 @@ from nomad_materials.actions.materials.models import (  # noqa: E402
     PrepareRunInput,
     StartProcessingInput,
 )
-from nomad_materials.actions.materials.run_state import (  # noqa: E402
-    RunDir,
-    group_upload_id,
-)
+from nomad_materials.actions.materials.run_state import RunDir  # noqa: E402
 
 pytestmark = pytest.mark.slow  # worker processes / Temporal test server
 
 RUN = 'run-1'
 IDS = ['Q', 'R']  # nomad_fakes: Q from the archive, R from MatID
-# the tests' only upload group (env: upload_groups=1)
-GROUP = group_upload_id('materials', 1, 0)
+UPLOAD = 'upload-1'  # the first one FakeUploads creates
 
 
-def start(ids=IDS, user='u1', run=RUN, **kw):
+def start(ids=IDS, user='u1', run=RUN, pat=PAT, action='', **kw):
     return A.prepare_run(
         PrepareRunInput(
             run_id=run,
+            workflow_id=action,
             workflow_input=MaterialsWorkflowInput(
-                user_id=user, material_ids=ids, max_per_material=5, **kw
+                user_id=user, pat=pat, material_ids=ids, max_per_material=5, **kw
             ),
         )
     )
+
+
+def resume_input(user='u1', pat=PAT, run=RUN):
+    return MaterialsWorkflowInput(user_id=user, pat=pat, resume_run_id=run)
+
+
+def resume(action='action-2', run=RUN, **kw):
+    return A.prepare_run(PrepareRunInput(
+        run_id=run, workflow_id=action, workflow_input=resume_input(run=run, **kw)))
 
 
 def materials_phase(n_chunks, first=0, run=RUN):
@@ -67,13 +74,12 @@ def materials_phase(n_chunks, first=0, run=RUN):
         A.compute_chunk(ComputeChunkInput(run_id=run, chunk_index=i))
 
 
-def rest(n_chunks, run=RUN):
+def rest(n_chunks, run=RUN, pat=PAT):
     A.compute_neighbors(ComputeNeighborsInput(run_id=run))
     A.compute_graph_stats(ComputeGraphStatsInput(run_id=run))
-    A.create_upload(CreateUploadInput(run_id=run))
     for i in range(n_chunks):
         A.build_entries_chunk(BuildEntriesChunkInput(run_id=run, chunk_index=i))
-    status = A.start_processing(StartProcessingInput(run_id=run))
+    status = A.start_processing(StartProcessingInput(run_id=run, pat=pat))
     while not status.done:
         status = A.get_processing_status(GetProcessingStatusInput(run_id=run))
     return A.finalize_run(FinalizeRunInput(run_id=run))
@@ -104,7 +110,7 @@ def archives(root):
     d = run_dir(root).archives_dir
     return {
         str(p.relative_to(d)): strip(json.loads(p.read_text()))
-        for p in sorted(d.glob('*/*/*.archive.json'))
+        for p in sorted(d.glob('*/*.archive.json'))
     }
 
 
@@ -147,19 +153,18 @@ def test_a_whole_run(env, tmp_path):
 
     uploads = env(tmp_path, polls=2)
     out = run_all(tmp_path)
-    assert out.upload_ids == [GROUP] and out.n_materials == 2 and out.n_entries == 2
-    assert out.n_sent == 2 and out.n_deleted == 0
-    assert uploads.created == [GROUP] and uploads.processed == [GROUP]
+    assert out.upload_id == UPLOAD and out.n_materials == 2 and out.n_entries == 2
+    assert uploads.created == [UPLOAD] == uploads.processed
+    assert uploads.uploads[UPLOAD]['user'] == 'u1'  # the PAT's account
     # each material alone in its folder, in the upload and in the run
-    assert sorted(uploads.uploads[GROUP]['files']) == ['Q/Q.archive.json',
-                                                      'R/R.archive.json']
+    assert sorted(uploads.uploads[UPLOAD]['files']) == ['Q/Q.archive.json',
+                                                       'R/R.archive.json']
     files = archives(tmp_path)
-    assert sorted(files) == ['group-00000/Q/Q.archive.json',
-                             'group-00000/R/R.archive.json']
+    assert sorted(files) == ['Q/Q.archive.json', 'R/R.archive.json']
     q, r = (files[f]['data'] for f in sorted(files))
     assert q['material_id'] == 'Q' and r['material_id'] == 'R'
     # Q (chunk 0) links to R (chunk 1): the entry id R has in its upload
-    r_entry = utils.generate_entry_id(GROUP, 'R/R.archive.json')
+    r_entry = utils.generate_entry_id(UPLOAD, 'R/R.archive.json')
     assert q['neighbourhood']['nearest_url'].endswith(r_entry)
     rd = run_dir(tmp_path)
     assert json.loads(rd.result_file.read_text())['output']['n_entries'] == 2
@@ -181,7 +186,7 @@ def test_entries_carry_current_graph_stats(env, tmp_path):
     assert json.loads(rd.neighbors_done.read_text())['full']
     stats = json.loads(rd.graph_stats_done.read_text())
     assert stats['n_materials'] == len(IDS) and stats['built']
-    for f in sorted(rd.archives_dir.glob('*/*/*.archive.json')):
+    for f in sorted(rd.archives_dir.glob('*/*.archive.json')):
         data = json.loads(f.read_text())['data']
         graph, hood = data['neighbourhood_graph'], data['neighbourhood']
         assert graph['list_built'] == hood['built'] == stats['built']
@@ -197,7 +202,7 @@ def test_without_graph_stats_only_the_runs_lists_are_computed(env, tmp_path):
     rd = run_dir(tmp_path)
     assert not json.loads(rd.neighbors_done.read_text())['full']
     assert json.loads(rd.graph_stats_done.read_text())['skipped']
-    for f in sorted(rd.archives_dir.glob('*/*/*.archive.json')):
+    for f in sorted(rd.archives_dir.glob('*/*.archive.json')):
         data = json.loads(f.read_text())['data']
         assert data['neighbourhood']['built'] and 'neighbourhood_graph' not in data
 
@@ -245,7 +250,6 @@ def test_every_activity_twice_gives_the_same_files(env, tmp_path):
     for act, inp in (
         (A.compute_neighbors, ComputeNeighborsInput(run_id=RUN)),
         (A.compute_graph_stats, ComputeGraphStatsInput(run_id=RUN)),
-        (A.create_upload, CreateUploadInput(run_id=RUN)),
     ):
         act(inp)
         before = tree(tmp_path)
@@ -266,7 +270,7 @@ def test_every_activity_twice_gives_the_same_files(env, tmp_path):
     'stop_after',
     [
         'prepare', 'fetch 0', 'compute 0', 'fetch 1', 'neighbors', 'graph stats',
-        'upload', 'entries 0',
+        'entries 0',
     ],
 )
 def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after):
@@ -292,7 +296,6 @@ def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after)
             'graph stats',
             lambda: A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN)),
         ),
-        ('upload', lambda: A.create_upload(CreateUploadInput(run_id=RUN))),
         (
             'entries 0',
             lambda: A.build_entries_chunk(
@@ -308,7 +311,7 @@ def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after)
     resumed = A.prepare_run(
         PrepareRunInput(
             run_id=RUN,
-            workflow_input=MaterialsWorkflowInput(user_id='u1', resume_run_id=RUN),
+            workflow_input=resume_input(),
         )
     )
     assert resumed.resumed and resumed.n_chunks == out.n_chunks
@@ -336,13 +339,12 @@ def test_a_stored_id_that_is_a_path_deletes_nothing(env, tmp_path, relative):
     materials_phase(out.n_chunks)
     A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
     A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
-    A.create_upload(CreateUploadInput(run_id=RUN))
     run = run_dir(tmp_path)
-    group = run.archives_group(0)
-    group.mkdir(parents=True)                   # so that '..' can be resolved
-    up = len(group.relative_to(tmp_path).parts)
+    folder = run.archives_dir
+    folder.mkdir(parents=True)                  # so that '..' can be resolved
+    up = len(folder.relative_to(tmp_path).parts)
     bad = '../' * up + 'outside' if relative else str(outside)
-    assert (group / bad).resolve() == outside
+    assert (folder / bad).resolve() == outside
     run.chunk_file(0).write_text(json.dumps([bad]))
     with pytest.raises(ApplicationError, match='not a material id') as err:
         A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=0))
@@ -403,7 +405,6 @@ def test_resume_position(env, tmp_path):
     A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
     assert rd.position() == ('graph_stats', 0)
     A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
-    A.create_upload(CreateUploadInput(run_id=RUN))
     assert rd.position() == ('entries', 0)
 
 
@@ -461,7 +462,7 @@ def test_a_user_removed_from_the_list_cannot_resume(env, tmp_path):
     with pytest.raises(ApplicationError, match='not allowed'):
         A.prepare_run(PrepareRunInput(
             run_id=RUN,
-            workflow_input=MaterialsWorkflowInput(user_id='u1', resume_run_id=RUN)))
+            workflow_input=resume_input()))
     assert tree(tmp_path) == before
 
 
@@ -479,9 +480,7 @@ def test_resume_refuses_another_user_or_configuration(env, tmp_path):
         A.prepare_run(
             PrepareRunInput(
                 run_id='other',
-                workflow_input=MaterialsWorkflowInput(
-                    user_id='u1', resume_run_id='other'
-                ),
+                workflow_input=resume_input(run='other'),
             )
         )
 
@@ -496,80 +495,89 @@ def test_resume_refuses_changed_deployment_options(env, tmp_path):
     assert start().resumed
 
 
-def test_upload_is_created_once_also_after_a_crash(env, tmp_path):
+def test_upload_is_created_once_also_after_a_crash(env, tmp_path, monkeypatch):
+    """The worker dies after NOMAD created the upload, before upload.json is
+    written: the retry finds the upload."""
     uploads = env(tmp_path)
+    real = uploads.create
+
+    def crash(*args):
+        real(*args)
+        monkeypatch.setattr(uploads, 'create', real)
+        raise RuntimeError('worker killed')
+
+    monkeypatch.setattr(uploads, 'create', crash)
+    with pytest.raises(RuntimeError, match='worker killed'):
+        start()
+    assert not run_dir(tmp_path).upload_file.exists()
     out = start()
+    assert uploads.created == [UPLOAD] == [run_dir(tmp_path).upload_id]
     materials_phase(out.n_chunks)
-    # crash: the group upload was created, upload.json not written yet (or
-    # another run created it)
-    uploads.create(GROUP, 'u1', 'x')
-    res = A.create_upload(CreateUploadInput(run_id=RUN))
-    assert res.n_uploads == 1 and res.n_created == 0
-    assert uploads.created == [GROUP]  # only the "crashed" one
-    assert A.create_upload(CreateUploadInput(run_id=RUN)).n_created == 0
+    assert rest(out.n_chunks).upload_id == UPLOAD
 
 
 def _entries_written(n_chunks):
     A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
     A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
-    A.create_upload(CreateUploadInput(run_id=RUN))
     for i in range(n_chunks):
         A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=i))
 
 
 def _finish_processing():
-    status = A.start_processing(StartProcessingInput(run_id=RUN))
+    status = A.start_processing(StartProcessingInput(run_id=RUN, pat=PAT))
     while not status.done:
         status = A.get_processing_status(GetProcessingStatusInput(run_id=RUN))
     return A.finalize_run(FinalizeRunInput(run_id=RUN))
 
 
 @pytest.mark.parametrize('nomad_got_it', [False, True])
-def test_a_crash_around_the_processing_request_sends_the_group_once(
+def test_a_crash_around_the_processing_request_sends_the_entries_once(
         env, tmp_path, monkeypatch, nomad_got_it):
-    """The worker dies while asking NOMAD to process a group: before NOMAD
-    got the request (the retry sends it), or after (the retry only notes
-    that it started). Either way NOMAD processes the group exactly once."""
+    """The worker dies while sending the entries: before NOMAD got them (the
+    retry sends them), or after (the retry only notes that it started).
+    Either way NOMAD processes the upload exactly once."""
     uploads = env(tmp_path, polls=2)
     out = start()
     materials_phase(out.n_chunks)
     _entries_written(out.n_chunks)
-    real = uploads.update_and_process
+    real = uploads.add_and_process
 
     def crash(*args):
         if nomad_got_it:
             real(*args)
-        monkeypatch.setattr(uploads, 'update_and_process', real)
+        monkeypatch.setattr(uploads, 'add_and_process', real)
         raise RuntimeError('worker killed')
 
-    monkeypatch.setattr(uploads, 'update_and_process', crash)
+    monkeypatch.setattr(uploads, 'add_and_process', crash)
     with pytest.raises(RuntimeError, match='worker killed'):
-        A.start_processing(StartProcessingInput(run_id=RUN))
-    st = json.loads(run_dir(tmp_path).group_processing_file(0).read_text())
+        A.start_processing(StartProcessingInput(run_id=RUN, pat=PAT))
+    st = json.loads(run_dir(tmp_path).processing_file.read_text())
     assert st['requested'] and 'started' not in st
+    assert run_dir(tmp_path).position() == ('processing', 0)
     result = _finish_processing()
-    assert uploads.processed == [GROUP]
-    assert result.n_sent == 2 and result.n_failures == 0
-    assert sorted(uploads.uploads[GROUP]['files']) == ['Q/Q.archive.json',
-                                                       'R/R.archive.json']
+    assert uploads.processed == [UPLOAD]
+    assert result.n_entries == 2 and result.n_failures == 0
+    assert sorted(uploads.uploads[UPLOAD]['files']) == ['Q/Q.archive.json',
+                                                        'R/R.archive.json']
 
 
 def test_processing_is_started_once(env, tmp_path):
     uploads = env(tmp_path, polls=3)
     out = start()
     materials_phase(out.n_chunks)
-    A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
-    A.create_upload(CreateUploadInput(run_id=RUN))
-    for i in range(out.n_chunks):
-        A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=i))
-    first = A.start_processing(StartProcessingInput(run_id=RUN))
+    _entries_written(out.n_chunks)
+    first = A.start_processing(StartProcessingInput(run_id=RUN, pat=PAT))
     assert not first.done
-    A.start_processing(StartProcessingInput(run_id=RUN))
-    assert uploads.processed == [GROUP]
-    # crash after processing started, before processing.json: not again
-    run_dir(tmp_path).processing_file.unlink()
-    A.start_processing(StartProcessingInput(run_id=RUN))
-    assert uploads.processed == [GROUP]
+    A.start_processing(StartProcessingInput(run_id=RUN, pat=PAT))
+    assert uploads.processed == [UPLOAD]
+    assert not list(run_dir(tmp_path).path.glob('*.zip'))
+
+
+def test_a_run_without_entries_sends_nothing(env, tmp_path):
+    uploads = env(tmp_path)
+    out = run_all(tmp_path, ids=['unknown'])
+    assert out.n_entries == 0 and out.upload_id == UPLOAD
+    assert uploads.processed == []
 
 
 def test_failures_are_collected(env, tmp_path, monkeypatch):
@@ -609,9 +617,7 @@ def test_activities_are_registered_with_their_input_models():
             'compute_chunk',
             'compute_neighbors',
             'compute_graph_stats',
-            'create_upload',
             'build_entries_chunk',
-            'start_group_processing',
             'start_processing',
             'get_processing_status',
             'finalize_run',
@@ -649,7 +655,7 @@ def test_activities_run_in_a_temporal_activity_context(env, tmp_path):
     inp = PrepareRunInput(
         run_id=RUN,
         workflow_input=MaterialsWorkflowInput(
-            user_id='u1', material_ids=IDS, max_per_material=5
+            user_id='u1', pat=PAT, material_ids=IDS, max_per_material=5
         ),
     )
     out = act_env.run(A.prepare_run, inp)
@@ -660,9 +666,7 @@ def test_activities_run_in_a_temporal_activity_context(env, tmp_path):
             A.prepare_run,
             PrepareRunInput(
                 run_id=RUN,
-                workflow_input=MaterialsWorkflowInput(
-                    user_id='u2', resume_run_id=RUN
-                ),
+                workflow_input=resume_input(user='u2'),
             ),
         )
     assert e.value.non_retryable and e.value.type == 'RunConfigError'
@@ -696,7 +700,7 @@ def test_a_hanging_material_times_out_and_the_chunk_completes(
         ('R', 'compute', 'timeout after 20 s')
     }
     assert result.n_entries == 1 and result.n_failures == 1
-    assert sorted(archives(tmp_path)) == ['group-00000/Q/Q.archive.json']
+    assert sorted(archives(tmp_path)) == ['Q/Q.archive.json']
 
 
 def test_compute_runs_in_worker_processes(env, tmp_path):
@@ -712,6 +716,8 @@ def test_compute_runs_in_worker_processes(env, tmp_path):
 def test_entries_nomad_failed_to_process_are_failures(env, tmp_path):
     """The upload is processed, but one entry fails (e.g. normalize rejects
     it): finalize_run lists it (stage processing) and counts it."""
+    from nomad import utils
+
     uploads = env(tmp_path)
     uploads.failing = {'R/R.archive.json'}
     out = run_all(tmp_path)
@@ -721,14 +727,14 @@ def test_entries_nomad_failed_to_process_are_failures(env, tmp_path):
     assert failures == [
         {
             'material_id': 'R',
-            'entry_id': 'E-R/R.archive.json',
+            'entry_id': utils.generate_entry_id(UPLOAD, 'R/R.archive.json'),
             'stage': 'processing',
             'reason': 'MaterialsEntry.normalize: no formula',
         }
     ]
     result = json.loads(rd.result_file.read_text())
     assert result['output']['n_failed_entries'] == 1
-    assert result['processing']['n_failed_entries'] == 1
+    assert len(result['processing']['failed_entries']) == 1
 
 
 def test_structure_check_problems_are_counted_not_failures(env, tmp_path, monkeypatch):
@@ -812,7 +818,7 @@ def test_the_source_folder_is_never_written(env, tmp_path, monkeypatch):
     assert out.n_entries == 2
     assert snapshot() == before
     assert not any(p.name.startswith('.') for p in source.rglob('*'))  # no tmp files
-    assert uploads.created == [GROUP] == uploads.processed
+    assert uploads.created == [UPLOAD] == uploads.processed
     assert os.access(source, os.R_OK)
 
 
@@ -832,105 +838,177 @@ def test_status_checks_wait_a_tenth_of_the_processing_time(
 
 
 # --------------------------------------------------------------------------- #
-# upload groups
+# one upload per run
 # --------------------------------------------------------------------------- #
-def test_a_second_run_sends_only_what_changed(env, tmp_path):
-    """The same materials again: every file equals the one in the upload
-    (unchanged neighbour lists keep their knn_built), so nothing is sent
-    and NOMAD processes nothing; the entries stay."""
+def links(root, run=RUN):
+    """material_id -> all entry ids its entry links to (figure and table)."""
+    d = run_dir(root, run).archives_dir
+    return {p.parent.name: set(re.findall(r'/apps/materials/([\w-]+)|"nearest_url": '
+                                          r'"materials/([\w-]+)"', p.read_text()))
+            for p in d.glob('*/*.archive.json')}
+
+
+def entry(upload_id, material_id):
+    from nomad import utils
+
+    return utils.generate_entry_id(upload_id,
+                                   f'{material_id}/{material_id}.archive.json')
+
+
+def linked(root, run=RUN):
+    return {x for pairs in links(root, run).values() for p in pairs for x in p if x}
+
+
+def test_a_second_run_has_its_own_upload_and_leaves_the_first(env, tmp_path):
     uploads = env(tmp_path)
     run_all(tmp_path)
-    files = dict(uploads.uploads[GROUP]['files'])
+    first = dict(uploads.uploads[UPLOAD]['files'])
     out = run_all(tmp_path, run='run-2')
-    assert out.n_entries == 2 and out.n_sent == 0 and out.n_deleted == 0
-    assert uploads.processed == [GROUP]                  # the first run only
-    assert uploads.uploads[GROUP]['files'] == files
-    st = json.loads(run_dir(tmp_path, 'run-2').group_processing_file(0).read_text())
-    assert st['n_unchanged'] == 2 and st['finished'] and 'started' not in st
+    assert out.upload_id == 'upload-2' and out.n_entries == 2
+    assert uploads.created == uploads.processed == [UPLOAD, 'upload-2']
+    assert uploads.uploads[UPLOAD]['files'] == first
+    # every run links to its own entries first
+    assert linked(tmp_path) == {entry(UPLOAD, m) for m in IDS}
+    assert linked(tmp_path, 'run-2') == {entry('upload-2', m) for m in IDS}
 
 
-def test_a_changed_entry_is_the_only_one_sent(env, tmp_path, monkeypatch):
-    from nomad_materials.data_processing.materials_db import entries as E
+def test_links_reach_earlier_runs_of_the_same_account_only(env, tmp_path):
+    """Q in one run, R in the next: R links to Q's entry if the same account
+    owns it. Another account's entry may be private: no link."""
+    env(tmp_path)
+    run_all(tmp_path, ids=['Q'])
+    run_all(tmp_path, ids=['R'], run='run-2')
+    assert entry(UPLOAD, 'Q') in linked(tmp_path, 'run-2')
+    out = start(['R'], run='run-3', pat='nomad_pat_other')
+    materials_phase(out.n_chunks, run='run-3')
+    rest(out.n_chunks, run='run-3', pat='nomad_pat_other')
+    assert linked(tmp_path, 'run-3') <= {entry('upload-3', 'R')}
 
+
+def test_entries_that_are_not_in_nomad_get_no_links(env, tmp_path):
+    """The entry ids are recorded for later runs once NOMAD has processed
+    the entries: not those of an unfinished run, nor of failed entries."""
+    uploads = env(tmp_path)
+    out = start(['Q'])
+    materials_phase(out.n_chunks)
+    _entries_written(out.n_chunks)                       # and never sent
+    run_all(tmp_path, ids=['R'], run='run-2')
+    assert entry(UPLOAD, 'Q') not in linked(tmp_path, 'run-2')
+    uploads.failing = {'Q/Q.archive.json'}
+    run_all(tmp_path, ids=['Q'], run='run-3')
+    run_all(tmp_path, ids=['R'], run='run-4')
+    assert entry('upload-3', 'Q') not in linked(tmp_path, 'run-4')
+
+
+# --------------------------------------------------------------------------- #
+# the personal access token
+# --------------------------------------------------------------------------- #
+def test_the_pat_is_checked_before_anything_else(env, tmp_path):
+    uploads = env(tmp_path)
+    with pytest.raises(ApplicationError, match='not valid') as e:
+        start(pat='nomad_pat_unknown')
+    assert e.value.type == 'RunConfigError' and e.value.non_retryable
+    assert uploads.created == [] and list(tmp_path.iterdir()) == []
+
+
+def test_the_pat_must_last_at_the_start_but_not_while_the_run_goes_on(env, tmp_path):
+    """After hours of running fewer hours are left: the same action goes on
+    (retry, continue as new), another one needs the full time again."""
+    uploads = env(tmp_path, min_pat_lifetime_h=48)
+    start(action='action-1')
+    resume(action='action-1')
+    resume(action='action-2')
+    assert uploads.min_hours == [48, 0, 48]
+
+
+def test_the_pat_is_written_nowhere(env, tmp_path, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
     uploads = env(tmp_path)
     run_all(tmp_path)
-    real = E.EntryBuilder._describe
+    uploads.accounts['nomad_pat_new'] = 'svc'
+    with pytest.raises(ApplicationError) as e:
+        resume(pat='nomad_pat_new')
+    files = [p for p in tmp_path.rglob('*') if p.is_file()]
+    assert files
+    for p in files:
+        assert b'nomad_pat_' not in p.read_bytes(), p
+    assert 'nomad_pat_' not in caplog.text + str(e.value)
 
-    def describe(mid, *a):
-        return real(mid, *a) + (' Changed.' if mid == 'R' else '')
 
-    monkeypatch.setattr(E.EntryBuilder, '_describe', staticmethod(describe))
-    out = run_all(tmp_path, run='run-2')
-    assert out.n_sent == 1
-    assert uploads.sent[-1] == (GROUP, ['R/R.archive.json'], [])
-
-
-def test_removed_materials_are_deleted_from_their_upload(env, tmp_path, monkeypatch):
-    """A material the pruning removes (its NOMAD entries are gone) loses its
-    entry: its folder is deleted from its upload group."""
-    from nomad_materials.data_processing.materials_db import runner
-
+# --------------------------------------------------------------------------- #
+# resuming
+# --------------------------------------------------------------------------- #
+def test_resume_with_a_new_pat_of_the_same_account(env, tmp_path):
     uploads = env(tmp_path)
+    out = start()
+    materials_phase(1)
+    del uploads.accounts[PAT]                            # revoked
+    with pytest.raises(ApplicationError, match='another account'):
+        resume(pat='nomad_pat_other')
+    resumed = resume(pat='nomad_pat_new')
+    assert (resumed.phase, resumed.next_chunk) == ('materials', 1)
+    materials_phase(out.n_chunks, 1)
+    result = rest(out.n_chunks, pat='nomad_pat_new')
+    assert result.n_entries == 2 and uploads.created == [UPLOAD] == uploads.processed
+
+
+def test_a_run_that_is_being_worked_on_is_not_resumed(env, tmp_path, monkeypatch):
+    env(tmp_path)
+    start(action='action-1')
+    before = tree(tmp_path)
+    monkeypatch.setattr(A, '_action_running', lambda action: action == 'action-1')
+    with pytest.raises(ApplicationError, match='still being worked on'):
+        resume(action='action-2')
+    assert tree(tmp_path) == before
+    assert resume(action='action-1').resumed             # itself, continued as new
+
+
+def test_a_failed_processing_is_repeated_in_the_same_upload(env, tmp_path):
+    uploads = env(tmp_path)
+    uploads.fail = True
     run_all(tmp_path)
-    real = runner.prune
-
-    def prune(*args, removed=None, **kw):
-        removed.add('R')
-        return real(*args, removed=removed, **kw)
-
-    monkeypatch.setattr(runner, 'prune', prune)
-    out = run_all(tmp_path, ids=['Q'], run='run-2')
-    assert out.n_deleted == 1 and out.n_sent == 0
-    assert uploads.sent[-1] == (GROUP, [], ['R'])
-    assert sorted(uploads.uploads[GROUP]['files']) == ['Q/Q.archive.json']
+    run = run_dir(tmp_path)
+    assert json.loads(run.result_file.read_text())['processing']['failed']
+    uploads.fail = False
+    assert resume().phase == 'processing'
+    result = _finish_processing()
+    assert result.n_entries == 2 and result.upload_id == UPLOAD
+    assert not json.loads(run.result_file.read_text())['processing']['failed']
+    assert uploads.created == [UPLOAD] and uploads.processed == [UPLOAD, UPLOAD]
 
 
-def test_a_group_goes_to_nomad_once_its_chunks_are_written(env, tmp_path):
-    """Q and R in different groups, one chunk each: after chunk 0 is
-    written, start_group_processing sends Q's group while R's waits for
-    chunk 1."""
-    from nomad_materials.actions.materials.models import StartGroupProcessingInput
-    from nomad_materials.actions.materials.run_state import group_of
-
-    n = 8
-    assert group_of('Q', n) != group_of('R', n)
-    uploads = env(tmp_path, upload_groups=n)
-    out = start()
-    materials_phase(out.n_chunks)
-    A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
-    A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
-    A.create_upload(CreateUploadInput(run_id=RUN))
-    assert len(uploads.created) == 2
-    q_group, r_group = (group_upload_id('materials', n, group_of(m, n))
-                        for m in ('Q', 'R'))
-    # chunks are sorted by group: the first chunk holds the first group
-    first = q_group if group_of('Q', n) < group_of('R', n) else r_group
-    A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=0))
-    A.start_group_processing(StartGroupProcessingInput(run_id=RUN))
-    assert uploads.processed == [first]
-    A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=1))
-    status = A.start_processing(StartProcessingInput(run_id=RUN))
-    while not status.done:
-        status = A.get_processing_status(GetProcessingStatusInput(run_id=RUN))
-    assert sorted(uploads.processed) == sorted([q_group, r_group])
-    result = A.finalize_run(FinalizeRunInput(run_id=RUN))
-    assert result.n_sent == 2 and sorted(result.upload_ids) == sorted(uploads.processed)
-
-
-def test_a_group_another_run_processes_waits(env, tmp_path):
-    """While NOMAD processes the group's upload for someone else, the group
-    is not sent; it is once that processing has ended."""
+def test_resuming_a_finished_run_changes_nothing(env, tmp_path):
     uploads = env(tmp_path)
-    out = start()
-    materials_phase(out.n_chunks)
-    A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
-    A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
-    A.create_upload(CreateUploadInput(run_id=RUN))
-    for i in range(out.n_chunks):
-        A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=i))
-    uploads.uploads[GROUP].update(processing=True, polls=1)   # someone else's
-    status = A.start_processing(StartProcessingInput(run_id=RUN))
-    assert not status.done and uploads.processed == []
-    while not status.done:
-        status = A.get_processing_status(GetProcessingStatusInput(run_id=RUN))
-    assert uploads.processed == [GROUP]
+    first = run_all(tmp_path)
+    uploads.uploads[UPLOAD]['published'] = True
+    assert resume().phase == 'finalize'
+    assert A.finalize_run(FinalizeRunInput(run_id=RUN)) == first
+    assert uploads.processed == [UPLOAD]
+
+
+@pytest.mark.parametrize('change, problem', [
+    ({'published': True}, 'is published'),
+    ({'user': 'svc'}, 'belongs to another account now'),
+    (None, 'was deleted'),
+])
+def test_a_run_whose_upload_is_gone_is_not_resumed(env, tmp_path, change, problem):
+    uploads = env(tmp_path)
+    start()
+    if change is None:
+        del uploads.uploads[UPLOAD]
+    else:
+        uploads.uploads[UPLOAD].update(change)
+    with pytest.raises(ApplicationError, match=problem) as e:
+        resume()
+    assert 'start a new run' in str(e.value) and uploads.created == [UPLOAD]
+
+
+def test_a_run_is_found_by_the_action_that_resumed_it(env, tmp_path):
+    env(tmp_path)
+    runs = [f'{i}' * 8 + '-0000-4000-8000-' + f'{i}' * 12 for i in (1, 2, 3)]
+    start(run=runs[0], action=f'action-u1-{runs[0]}')
+    for name, action in ((runs[0], runs[1]), (runs[1], runs[2]), (runs[2], runs[2])):
+        out = resume(run=name, action=f'action-u1-{action}')
+        assert out.resumed and out.run_id == runs[0]

@@ -11,9 +11,11 @@ reach):
     records/              JsonShardStore, key material_id: one record per
                           material (representative, statistics, symmetry,
                           conventional cell), written by process_materials
-    entries/              JsonShardStore, key material_id: entry_id of the
-                          material's entry in NOMAD, written by build_entries
-                          (links in the nearest-neighbour figures)
+    entries/<account>/    JsonShardStore, key material_id: entry_id of the
+                          material's newest entry in NOMAD, for the links
+                          between materials. One store per account that owns
+                          uploads (a hash of its id): a link never goes to an
+                          entry of another account, which may be private
     mbtr-<hash>/          everything that depends on the descriptor config
       store.json, shards/ FeatureStore: one MBTR row per material
       neighbours/         JsonShardStore, key material_id: neighbour list
@@ -29,6 +31,7 @@ gets new MBTR rows and neighbour lists, while the records stay valid.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -114,10 +117,14 @@ class MaterialsSettings:
 
 
 class MaterialsRoot:
-    """Paths and stores under one root directory (module docstring)."""
+    """Paths and stores under one root directory (module docstring).
+    ``account_id``: whose entries ``entries`` holds; None: a single-user
+    script (runner.run_materials)."""
 
-    def __init__(self, root: os.PathLike):
+    def __init__(self, root: os.PathLike, account_id: str | None = None):
         self.root = Path(root).expanduser()
+        self.account = (hashlib.sha256(account_id.encode()).hexdigest()[:16]
+                        if account_id else "local")
         self.root.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -126,7 +133,12 @@ class MaterialsRoot:
 
     @property
     def entries(self) -> JsonShardStore:
-        return JsonShardStore(self.root / "entries")
+        return JsonShardStore(self.root / "entries" / self.account)
+
+    def all_entries(self) -> list[JsonShardStore]:
+        """The entries stores of all accounts."""
+        return [JsonShardStore(p.parent)
+                for p in sorted((self.root / "entries").glob("*/shards"))]
 
     def descriptor_dir(self, descriptor_hash: str) -> Path:
         return self.root / f"mbtr-{descriptor_hash}"

@@ -3,35 +3,32 @@ here, so any later activity, retry or action instance can continue it.
 Plain Python (no Temporal), so it can be tested on its own.
 
     <runs>/<run_id>/
-      config.json              run input + deployment options + config_hash;
-                               written LAST by prepare_run (= prepared)
-      chunks/<i>.json          material_ids of chunk i (sorted by upload
-                               group, so a group is complete early)
-      groups.json              upload group -> {upload_id, chunks}: the
-                               groups the run writes to, and which chunks
-                               hold their materials
+      config.json              run input + deployment options + config_hash,
+                               the account that owns the upload, the action
+                               working on the run; written LAST by
+                               prepare_run (= prepared). Never the PAT
+      upload.json              {"upload_id"}: the run's upload, created by
+                               prepare_run
+      resumes.json             only this file: the action with this id resumed
+                               the run {"run_id"}
+      chunks/<i>.json          material_ids of chunk i
       stale.json               neighbor lists invalidated by the pruning
-      removed.json             materials the pruning removed: their entries
-                               are deleted from their upload group
       fetch/<i>/               fetch work directory of chunk i (fetched
                                archives, MatID structures);
       fetch/<i>/fetch.json     fetch result (= chunk i fetched)
       compute/<i>.json         compute report summary (= chunk i computed)
+      with_record.json         the materials that will get an entry
       neighbors.json           neighbor report (= neighbors computed)
       graph_stats.json         graph statistics summary, or skipped
                                (= graph statistics computed)
-      upload.json              {"created", "locations"}: the run's group
-                               uploads exist, entry ids recorded
-      archives/group-<g>/<material_id>/<material_id>.archive.json
-                               the files for upload group g: one folder per
+      archives/<material_id>/<material_id>.archive.json
+                               the files of the upload: one folder per
                                material, so NOMAD counts no other material's
                                file as part of an entry (its aux files, its
-                               hash). Files identical to the upload's are
-                               removed before the group is processed.
+                               hash)
       entries/<i>.json         built entries of chunk i (= chunk i written)
-      processing/<g>.json      processing of group g requested / started /
+      processing.json          processing of the upload requested / started /
                                finished
-      processing.json          processing phase started / all groups finished
       failures/<stage>-<i>.jsonl   per activity; finalize_run merges them
       failures.jsonl           all failures of the run
       timing/<activity>.json   timing summary + per-item times per activity call
@@ -40,13 +37,8 @@ Plain Python (no Temporal), so it can be tested on its own.
 Every file is written to ``.<name>.tmp`` and renamed, so a file that exists
 is complete; a done marker is written after everything it marks.
 
-Upload groups: the entries do not go into an upload of the run but into
-``upload_groups`` fixed uploads, shared by all runs. A material always goes
-into the same one (group_of: a hash of its id) at the same path
-(mainfile), so it keeps its entry id; a later run sends only the files
-that changed, and NOMAD processes (and re-indexes) only the groups that got
-one. The upload ids follow from collection name, number of groups and group
-(group_upload_id): changing either moves every material to new uploads.
+Every run has its own upload and puts all its entries into it; it never
+touches another one. Resuming a run continues in the same upload.
 """
 from __future__ import annotations
 
@@ -63,9 +55,7 @@ from nomad_materials.data_processing.materials_db.layout import check_material_i
 # retries are not (a resumed run may use other values).
 RESULT_OPTIONS = ("symmetry_engine", "knn_descriptor", "max_neighbors",
                   "store_knn_config", "entry_url", "source", "api", "data_dir",
-                  "cache_dir", "k", "species", "chunk_size", "graph_stats",
-                  "upload_groups", "upload_collection")
-GROUP_PREFIX = "group-"
+                  "cache_dir", "k", "species", "chunk_size", "graph_stats")
 
 
 class RunConfigError(Exception):
@@ -106,24 +96,8 @@ def config_hash(run_config: dict, options: dict) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def group_of(material_id: str, n_groups: int) -> int:
-    """The upload group of a material: fixed for a number of groups."""
-    digest = hashlib.sha256(material_id.encode()).digest()
-    return int.from_bytes(digest[:8], "big") % n_groups
-
-
-def group_upload_id(collection: str, n_groups: int, group: int) -> str:
-    """The id of an upload group, fixed before the upload exists (22
-    url-safe characters, like NOMAD's own ids)."""
-    import base64
-
-    digest = hashlib.sha256(
-        f"nomad-materials-group:{collection}:{n_groups}:{group}".encode()).digest()
-    return base64.urlsafe_b64encode(digest).decode()[:22]
-
-
 def mainfile(material_id: str) -> str:
-    """Path of a material's archive in its upload group (the entry's
+    """Path of a material's archive in the run's upload (the entry's
     mainfile): alone in its own folder, see the module docstring."""
     return f"{material_id}/{material_id}.archive.json"
 
@@ -132,6 +106,19 @@ class RunDir:
     def __init__(self, runs_root: os.PathLike, run_id: str):
         self.run_id = run_id
         self.path = Path(runs_root) / run_id
+
+    @classmethod
+    def find(cls, runs_root: os.PathLike, run_id: str) -> RunDir:
+        """The run ``run_id``, or the one the action with this id resumed."""
+        resumed = read_json(Path(runs_root) / run_id / "resumes.json")
+        return cls(runs_root, resumed["run_id"] if resumed else run_id)
+
+    def resumed_by(self, run_id: str):
+        """Note that the action with this id resumed the run, so that the run
+        can be named by it, too."""
+        if run_id != self.run_id:
+            write_json(self.path.with_name(run_id) / "resumes.json",
+                       {"run_id": self.run_id})
 
     # -- paths ---------------------------------------------------------------- #
     @property
@@ -170,32 +157,18 @@ class RunDir:
     def archives_dir(self) -> Path:
         return self.path / "archives"
 
-    def archives_group(self, group: int) -> Path:
-        return self.archives_dir / f"{GROUP_PREFIX}{group:05d}"
-
-    def material_dir(self, group: int, material_id: str) -> Path:
+    def material_dir(self, material_id: str) -> Path:
         """The folder of one material's archive. It is deleted before it is
-        written again, so an id that could lead out of the group's folder
-        (a run prepared before the input was checked) is refused."""
+        written again, so an id that could lead out of archives/ (a run
+        prepared before the input was checked) is refused."""
         try:
-            return self.archives_group(group) / check_material_id(material_id)
+            return self.archives_dir / check_material_id(material_id)
         except ValueError as exc:
             raise RunConfigError(f"run {self.run_id}: {exc}") from exc
 
     @property
-    def groups_file(self) -> Path:
-        return self.path / "groups.json"
-
-    def groups(self) -> dict[int, dict]:
-        """group -> {"upload_id", "chunks"}"""
-        return {int(g): v for g, v in (read_json(self.groups_file) or {}).items()}
-
-    @property
-    def removed_file(self) -> Path:
-        return self.path / "removed.json"
-
-    def group_processing_file(self, group: int) -> Path:
-        return self.path / "processing" / f"{group}.json"
+    def with_record_file(self) -> Path:
+        return self.path / "with_record.json"
 
     def entries_done(self, i: int) -> Path:
         return self.path / "entries" / f"{i}.json"
@@ -241,9 +214,31 @@ class RunDir:
             raise RunConfigError(f"run {self.run_id} has no chunk {i}")
         return ids
 
-    def upload_ids(self) -> list[str]:
-        """The upload of every group the run writes to."""
-        return [g["upload_id"] for _, g in sorted(self.groups().items())]
+    @property
+    def upload_id(self) -> str:
+        info = read_json(self.upload_file)
+        if info is None:
+            raise RunConfigError(f"run {self.run_id} has no upload")
+        return info["upload_id"]
+
+    @property
+    def account_id(self) -> str:
+        """The account that owns the run's upload."""
+        return self.config()["account_id"]
+
+    def built(self) -> list[str]:
+        """The materials whose entry is written, of all chunks."""
+        return [m for i in range(self.n_chunks)
+                for m in (read_json(self.entries_done(i)) or {}).get("built", [])]
+
+    def reopen_processing(self):
+        """Forget a failed processing of the upload, so that a resumed run
+        sends the entries again."""
+        processing = read_json(self.processing_file) or {}
+        if processing.get("finished") and processing.get("failed"):
+            for path in (self.result_file, self.all_failures,
+                         self.failures_file("processing"), self.processing_file):
+                path.unlink(missing_ok=True)
 
     def position(self) -> tuple[str, int]:
         """(phase, first chunk of that phase not done) from the done markers:
