@@ -14,11 +14,11 @@ Needs NOMAD's infrastructure (Elasticsearch, MongoDB, the files). Inside
 NOMAD (the Action worker) it is set up already; elsewhere
 (a script) NomadInternalSource sets it up from nomad.yaml on first use.
 
-Visibility: ``owner=None`` (default) sees every entry of the installation,
-published or not, which is what a local Oasis and a server-side Action
-want; the archives are then read as NOMAD's admin user. Any owner of the
-API ('public', 'visible', 'user', ...) can be given instead, with
-``user_id`` where the owner needs one.
+Visibility: only what everybody may see, published entries without embargo
+(NOMAD's owner 'public', as source 'api' reads them). This code runs inside
+NOMAD, where nothing else would stop it from reading private entries, and what
+is computed from an entry goes into the stores all runs share and into uploads
+of other accounts. So there is no option for more.
 
 The materials' own entries are never part of the index: neither those of
 the former materials parser (EXCLUDED_PARSERS) nor any MaterialsEntry, whoever
@@ -42,6 +42,9 @@ EXCLUDED_PARSERS = frozenset({"nomad_materials.parsers:materials_parser_entry_po
 # entries are parsed by NOMAD's archive.json parser, so parser_name does not
 # tell them apart)
 EXCLUDED_ENTRY_TYPES = frozenset({"MaterialsEntry"})
+
+# whose view of the installation is read: anybody's
+OWNER = "public"
 
 # Elasticsearch returns at most 10,000 hits per page
 MAX_PAGE_SIZE = 10_000
@@ -87,11 +90,9 @@ def _api_query(query: dict):
 class NomadInternalSource:
     """MaterialsDataSource on the NOMAD installation's own storage."""
 
-    def __init__(self, owner: str | None = None, user_id: str | None = None,
-                 page_size: int = 5000, excluded_parsers=EXCLUDED_PARSERS,
+    def __init__(self, page_size: int = 5000, excluded_parsers=EXCLUDED_PARSERS,
                  excluded_entry_types=EXCLUDED_ENTRY_TYPES):
         _ensure_infrastructure()
-        self.owner, self.user_id = owner, user_id
         self.page_size = min(int(page_size), MAX_PAGE_SIZE)
         self.excluded_parsers = frozenset(excluded_parsers)
         self.excluded_entry_types = frozenset(excluded_entry_types)
@@ -109,7 +110,7 @@ class NomadInternalSource:
 
         self.n_requests += 1
         return search(
-            owner=self.owner, user_id=self.user_id, query=_api_query(query),
+            owner=OWNER, query=_api_query(query),
             pagination=MetadataPagination(page_size=page_size or self.page_size,
                                           order_by="entry_id",
                                           page_after_value=page_after),
@@ -140,7 +141,7 @@ class NomadInternalSource:
 
     # -- archives ------------------------------------------------------------- #
     def _uploads_of(self, entry_ids: list[str]) -> dict[str, str]:
-        """entry_id -> upload_id, from the search index."""
+        """entry_id -> upload_id of the public ones, from the search index."""
         out: dict[str, str] = {}
         for i in range(0, len(entry_ids), MAX_PAGE_SIZE):
             chunk = entry_ids[i:i + MAX_PAGE_SIZE]
@@ -156,27 +157,15 @@ class NomadInternalSource:
 
         key = json.dumps(required, sort_keys=True)
         if key not in self._readers:
-            self._readers[key] = RequiredReader(required, user=self._reader_user())
+            # no user: where it follows a reference, it reads public uploads only
+            self._readers[key] = RequiredReader(required, user=None)
         return self._readers[key]
-
-    def _reader_user(self):
-        """The user RequiredReader reads as. It checks upload access when it
-        resolves an archive's m_def, and refuses an unpublished upload to no
-        user (401). With owner=None every entry is visible (module docstring),
-        so the reader reads as NOMAD's admin user, who may view every upload;
-        with an owner it reads as ``user_id`` (or no user)."""
-        from nomad.config import config
-        from nomad.datamodel import User
-
-        if self.owner is None:
-            return User(user_id=config.services.admin_user_id)
-        return User(user_id=self.user_id) if self.user_id else None
 
     def fetch_archives(self, entry_ids: Iterable[str], *, required: dict | None = None,
                        label: str | None = None, **_) -> list[dict]:
         """{"entry_id", "archive"} hits, in the order of ``entry_ids``. An
-        entry that is not in the index or has no archive file is left out
-        (as the API leaves it out)."""
+        entry that is not in the index, not public, or has no archive file is
+        left out (as the API leaves it out)."""
         required = required or ARCHIVE_REQUIRED
         entry_ids = list(dict.fromkeys(entry_ids))
         t = time.perf_counter()
@@ -242,4 +231,4 @@ class NomadInternalSource:
             api = config.api_url()
         except Exception:  # noqa: BLE001  (provenance only)
             api = "?"
-        return f"{api} (read internally, owner={self.owner})"
+        return f"{api} (read internally, public entries)"

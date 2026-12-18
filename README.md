@@ -63,6 +63,13 @@ when they start or resume a run. `groups: [all]` opens it to every logged-in
 user: a run takes a lot of computing time, so only do this on an installation
 where you trust all users.
 
+**Only public data is read**: published entries without embargo, whatever the
+`source`. There is no option to read more, because the results go into uploads of
+other accounts. An installation that ran a development version with
+`source: oasis` may have results of private entries in its shared results and
+uploads: this version does not remove them. Start with an empty `cache_dir` and
+delete those uploads.
+
 `nomad_api_url` is the address of this installation's own API as the CPU worker
 reaches it; the upload is written through it. The default is built from
 `services.api_host`, which is usually wrong inside a container. Do not confuse

@@ -513,9 +513,11 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
     # every id is checked before anything is written or deleted
     folders = [run.material_dir(m) for m in ids]
     upload_id, entry_ids = run.upload_id, _entry_ids(run)
+    # only what this run found entries of: the stores may know a material from
+    # an earlier run, but its entries may not be public or may be gone
     archives = {m: EntryArchive(metadata=EntryMetadata(
-        entry_id=entry_ids.get(m), upload_id=upload_id, mainfile=mainfile(m)))
-        for m in ids}
+        entry_id=entry_ids[m], upload_id=upload_id, mainfile=mainfile(m)))
+        for m in ids if m in entry_ids}
     run_options = _run_options(ep)
     settings = run_options.settings(run.config()["run"])
     # the entry ids are recorded for later runs by finalize_run, once NOMAD
@@ -529,11 +531,10 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
                    own_folder=True)
     # materials without a record are in the compute failures already; only
     # one that compute gave a record and that is gone now is new here
-    had_record = set((read_json(run.compute_done(i)) or {}).get("with_record") or ())
     write_jsonl(run.failures_file("entries", i), [
         {"material_id": m, "entry_id": None, "stage": "entries",
-         "reason": "record missing in the store"}
-        for m in result["no_record"] if m in had_record])
+         "reason": "record missing in the store"} for m in result["no_record"]])
+    no_record = sorted(set(ids) - set(result["built"]))
     # the checks normalize applies again (structure_check): counted in
     # result.json, not failures
     checks = {}
@@ -542,13 +543,12 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
         checks[m] = (list(rs.check_problems or []) if rs is not None
                      else ["no resolved structure"])
     write_json(run.entries_done(i), {
-        "built": result["built"], "no_record": result["no_record"],
+        "built": result["built"], "no_record": no_record,
         "check_problems": {m: p for m, p in checks.items() if p}})
     _timed(run, "build_entries_chunk", i, timer, t0)
     log.info("entries written", run_id=run.run_id, chunk=i,
-             n_built=len(result["built"]), n_no_record=len(result["no_record"]))
-    return ChunkOutput(n_materials=len(result["built"]),
-                       n_failed=len(result["no_record"]))
+             n_built=len(result["built"]), n_no_record=len(no_record))
+    return ChunkOutput(n_materials=len(result["built"]), n_failed=len(no_record))
 
 
 def _now() -> str:

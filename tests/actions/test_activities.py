@@ -900,6 +900,27 @@ def test_entries_that_are_not_in_nomad_get_no_links(env, tmp_path):
     assert entry('upload-3', 'Q') not in linked(tmp_path, 'run-4')
 
 
+def test_a_cached_material_without_entries_gets_no_entry(env, tmp_path, monkeypatch):
+    """R was computed before, and this run finds no entry of it (they are not
+    public, or were deleted): its old results are not published again."""
+    from nomad_fakes import FakeClient
+
+    class OnlyQ(FakeClient):
+        def iter_index(self, query, **kw):
+            return [(e, m) for e, m in super().iter_index(query, **kw) if m == 'Q']
+
+    uploads = env(tmp_path)
+    run_all(tmp_path)
+    monkeypatch.setattr(A, 'make_client', lambda ro, cfg, ep: OnlyQ())
+    out = run_all(tmp_path, run='run-2')
+    assert out.n_entries == 1 and out.upload_id == 'upload-2'
+    assert list(uploads.uploads['upload-2']['files']) == ['Q/Q.archive.json']
+    failures = [json.loads(x) for x in
+                run_dir(tmp_path, 'run-2').all_failures.read_text().splitlines()]
+    assert [(f['material_id'], f['reason']) for f in failures] == [
+        ('R', 'no public entries found')]
+
+
 def test_a_run_removes_nothing_from_the_shared_stores(env, tmp_path, monkeypatch):
     """Also when no entry is found any more (its upload was deleted, or
     NOMAD's search index is being rebuilt): the results of earlier runs stay.

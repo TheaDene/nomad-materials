@@ -51,9 +51,10 @@ class PipelineOptions(BaseModel):
         'auto',
         description="Where the material entries are read from: 'oasis' (this "
                     "NOMAD installation's own entries, read internally: no HTTP, "
-                    "unpublished entries included), 'api' (the NOMAD API in "
-                    "'api'), 'local' (the folder in 'data_dir'), or 'auto' "
-                    "('local' if data_dir is set, else 'api').",
+                    "published entries without embargo only), 'api' (the NOMAD "
+                    "API in 'api', public entries only), 'local' (the folder in "
+                    "'data_dir'), or 'auto' ('local' if data_dir is set, else "
+                    "'api').",
     )
     api: str | None = Field(
         None,
