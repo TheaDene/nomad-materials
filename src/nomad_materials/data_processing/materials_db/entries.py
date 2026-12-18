@@ -25,7 +25,7 @@ from nomad_materials.data_processing.materials_db import (
     structure_builder as Builder,
 )
 
-from .layout import MaterialsRoot, MaterialsSettings
+from .layout import MaterialsRoot, MaterialsSettings, check_material_id
 
 GUI_BASE = 'https://nomad-lab.eu/prod/v1/gui/materials/'
 # path of the Materials app (apps/__init__.py); GUI v2 shows an entry of the
@@ -603,7 +603,10 @@ def write_archives(archives: dict, out_dir: os.PathLike, *,
     processes each one as an entry with this data section. ``own_folder``:
     each in ``<material_id>/``, so that NOMAD counts no other file as part of
     the entry (all files next to a mainfile are its aux files: listed in its
-    metadata and part of the hash its RFC 3161 timestamp is taken of)."""
+    metadata and part of the hash its RFC 3161 timestamp is taken of).
+    ValueError, and nothing written, if an id is not a material id."""
+    for mid in archives:
+        check_material_id(mid)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     paths = []

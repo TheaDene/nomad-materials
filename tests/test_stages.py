@@ -354,3 +354,17 @@ def test_nothing_is_pruned_when_every_entry_exists(tmp_path):
     root = MaterialsRoot(tmp_path / "r")
     root.entries.put_many([{"material_id": "a", "entry_id": "e-a"}])
     assert orphaned_materials(root, keep=[], entry_exists=set) == set()
+
+
+@pytest.mark.parametrize("bad", ["../x", "/abs", "..", "a/b", "m1\n"])
+def test_archives_are_only_written_below_their_folder(tmp_path, bad):
+    from types import SimpleNamespace
+
+    from nomad_materials.data_processing.materials_db.entries import write_archives
+
+    archive = SimpleNamespace(data=SimpleNamespace(m_to_dict=lambda **kw: {}))
+    for own_folder in (True, False):
+        with pytest.raises(ValueError, match="not a material id"):
+            write_archives({"m1": archive, bad: archive}, tmp_path / "out",
+                           own_folder=own_folder)
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []

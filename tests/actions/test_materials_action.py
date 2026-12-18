@@ -108,6 +108,19 @@ def test_input_rejects_empty_material_ids(ids):
         MaterialsWorkflowInput(user_id="u", material_ids=ids)
 
 
+@pytest.mark.parametrize("bad", [
+    "/abs/path", "..", ".", "../../x", "a/b", "a\\b", "m1\nm2", "m 1", "m*",
+    "x" * 129])
+def test_listed_material_ids_cannot_be_paths(bad):
+    """An id names a folder of the run and of the upload (written, and
+    deleted before a retry writes it again): the list takes the same
+    characters as the pasted text."""
+    from nomad_materials.actions.materials.models import MaterialsWorkflowInput
+
+    with pytest.raises(ValidationError):
+        MaterialsWorkflowInput(user_id="u", material_ids=["m1", bad])
+
+
 def test_resume_needs_no_material_ids():
     from nomad_materials.actions.materials.models import MaterialsWorkflowInput
 
@@ -258,6 +271,8 @@ def test_pasted_ids_survive_the_temporal_round_trip():
     ({"material_ids_text": ", ,\n,"}, "holds no material ids"),
     ({"material_ids_text": '["m1", "m2"]'}, "not material ids"),
     ({"material_ids_text": "m1; m2"}, "not material ids"),
+    ({"material_ids_text": "m1, ../../x"}, "not material ids"),
+    ({"material_ids_text": "x" * 129}, "not material ids"),
     ({}, "required unless resume_run_id"),
     ({"material_ids_text": "   \n  "}, "required unless resume_run_id"),
     ({"material_ids": ["m1"], "material_ids_text": "m1",

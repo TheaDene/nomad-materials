@@ -56,6 +56,8 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
+from nomad_materials.data_processing.materials_db.layout import check_material_id
+
 # deployment options that change what a run computes, or how it is cut into
 # chunks: part of the config hash. Throttle, parallelism, timeouts and
 # retries are not (a resumed run may use other values).
@@ -170,6 +172,15 @@ class RunDir:
 
     def archives_group(self, group: int) -> Path:
         return self.archives_dir / f"{GROUP_PREFIX}{group:05d}"
+
+    def material_dir(self, group: int, material_id: str) -> Path:
+        """The folder of one material's archive. It is deleted before it is
+        written again, so an id that could lead out of the group's folder
+        (a run prepared before the input was checked) is refused."""
+        try:
+            return self.archives_group(group) / check_material_id(material_id)
+        except ValueError as exc:
+            raise RunConfigError(f"run {self.run_id}: {exc}") from exc
 
     @property
     def groups_file(self) -> Path:

@@ -504,6 +504,8 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
         raise RuntimeError(f"run {run.run_id} has no upload groups yet")
     ids = run.chunk(i)
     upload_of, n_groups = _upload_of(run), _n_groups(run)
+    # every id is checked before anything is written or deleted
+    folders = {m: run.material_dir(group_of(m, n_groups), m) for m in ids}
     entry_ids = {m: utils.generate_entry_id(upload_of(m), mainfile(m)) for m in ids}
     archives = {m: EntryArchive(metadata=EntryMetadata(
         entry_id=entry_ids[m], upload_id=upload_of(m), mainfile=mainfile(m)))
@@ -512,9 +514,8 @@ def build_entries_chunk(data: BuildEntriesChunkInput, ep) -> ChunkOutput:
     settings = run_options.settings(run.config()["run"])
     result = runner.write_entries(_stores(ep), settings, _make_calc(), archives,
                                   entry_ids, run_options, _Log(), timer)
-    for m in ids:                                # a retry writes the same set
-        shutil.rmtree(run.archives_group(group_of(m, n_groups)) / m,
-                      ignore_errors=True)
+    for folder in folders.values():              # a retry writes the same set
+        shutil.rmtree(folder, ignore_errors=True)
     by_group: dict = {}
     for m in result["built"]:
         by_group.setdefault(group_of(m, n_groups), {})[m] = archives[m]

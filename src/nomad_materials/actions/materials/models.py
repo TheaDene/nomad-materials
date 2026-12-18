@@ -4,7 +4,8 @@ NOMAD builds the start form from ``MaterialsWorkflowInput``'s JSON schema
 (``user_id`` is hidden and filled with the logged-in user) and validates the
 submitted dict against it. Every field of the input is therefore settable by
 the user: there are no hidden internal fields, and unknown keys are refused.
-Pydantic only: this module is imported inside the Temporal workflow sandbox.
+Pydantic only (and layout.py, which the entry point imports too): this module
+is imported inside the Temporal workflow sandbox.
 
 Temporal never carries material_id lists except once, in the start input and
 in ``PrepareRunInput``: prepare_run writes the chunks to the run directory and
@@ -17,12 +18,19 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-MaterialId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+from nomad_materials.data_processing.materials_db.layout import (
+    MATERIAL_ID_MAX_LENGTH,
+    MATERIAL_ID_PATTERN,
+    is_material_id,
+)
+
+# a material_id names folders that are written and deleted: never a path
+MaterialId = Annotated[str, StringConstraints(
+    strip_whitespace=True, pattern=MATERIAL_ID_PATTERN,
+    max_length=MATERIAL_ID_MAX_LENGTH)]
 # a run_id names a directory: no path separators or dots
 RunId = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
 
-# NOMAD material_ids (and pasted tokens) use these characters only
-MATERIAL_ID_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 # separators between pasted ids: commas and any whitespace (spaces, tabs,
 # newlines)
 ID_SEPARATORS = re.compile(r'[,\s]+')
@@ -36,7 +44,7 @@ def parse_material_ids_text(text: str) -> list[str]:
     order). A token that is not a material id (e.g. with quotes or brackets
     from a pasted JSON list) is an error, not silently passed on."""
     ids = list(dict.fromkeys(t for t in ID_SEPARATORS.split(text or '') if t))
-    bad = [t for t in ids if not MATERIAL_ID_RE.match(t)]
+    bad = [t for t in ids if not is_material_id(t)]
     if bad:
         shown = ', '.join(repr(t) for t in bad[:MAX_SHOWN_BAD_IDS])
         more = (f' (and {len(bad) - MAX_SHOWN_BAD_IDS} more)'

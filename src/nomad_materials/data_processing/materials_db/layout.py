@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -41,6 +42,25 @@ from .jsonstore import JsonShardStore
 # titles). The entry point option ``k`` defaults to it; a k in a
 # *.materials.json is ignored.
 KNN_K = 10
+
+# a material_id names files and folders (of a run, of an upload), so it can
+# never be a path: no separators, no dots
+MATERIAL_ID_PATTERN = r"^[A-Za-z0-9_-]+$"
+MATERIAL_ID_MAX_LENGTH = 128
+
+
+def is_material_id(text: str) -> bool:
+    return (len(text) <= MATERIAL_ID_MAX_LENGTH
+            and re.fullmatch(MATERIAL_ID_PATTERN, text) is not None)
+
+
+def check_material_id(material_id: str) -> str:
+    """``material_id`` if it is one, else ValueError. For every place that
+    makes a path from an id: the id may come from a file or a store written
+    before the input was checked."""
+    if not is_material_id(material_id):
+        raise ValueError(f"not a material id: {material_id!r:.80}")
+    return material_id
 
 
 @dataclass(frozen=True)

@@ -322,6 +322,34 @@ def test_interrupted_and_resumed_equals_uninterrupted(env, tmp_path, stop_after)
     assert got == want, diff_paths(got, want)[:10]
 
 
+@pytest.mark.parametrize('relative', [False, True])
+def test_a_stored_id_that_is_a_path_deletes_nothing(env, tmp_path, relative):
+    """build_entries_chunk deletes the folder of every material of its chunk
+    before writing it. The ids come from the run directory, which may have
+    been prepared before the input was checked: one that leaves the run's
+    archives is refused, and nothing is deleted."""
+    env(tmp_path)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'keep.txt').write_text('keep')
+    out = start()
+    materials_phase(out.n_chunks)
+    A.compute_neighbors(ComputeNeighborsInput(run_id=RUN))
+    A.compute_graph_stats(ComputeGraphStatsInput(run_id=RUN))
+    A.create_upload(CreateUploadInput(run_id=RUN))
+    run = run_dir(tmp_path)
+    group = run.archives_group(0)
+    group.mkdir(parents=True)                   # so that '..' can be resolved
+    up = len(group.relative_to(tmp_path).parts)
+    bad = '../' * up + 'outside' if relative else str(outside)
+    assert (group / bad).resolve() == outside
+    run.chunk_file(0).write_text(json.dumps([bad]))
+    with pytest.raises(ApplicationError, match='not a material id') as err:
+        A.build_entries_chunk(BuildEntriesChunkInput(run_id=RUN, chunk_index=0))
+    assert err.value.non_retryable
+    assert (outside / 'keep.txt').read_text() == 'keep'
+
+
 def test_a_crash_mid_chunk_keeps_the_mbtrs_saved_so_far(env, tmp_path, monkeypatch):
     """The worker dies while computing a chunk (Q and R): after Q's MBTR was
     saved (MBTR_FLUSH_EVERY materials at a time; 1 here), before R's. The
