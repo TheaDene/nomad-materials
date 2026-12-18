@@ -205,12 +205,35 @@ def _context(run_id: str, ep):
 # --------------------------------------------------------------------------- #
 # activities
 # --------------------------------------------------------------------------- #
+def _check_user(ep, user_id: str):
+    """RunConfigError unless ``user_id`` is one of the entry point's
+    ``users`` or in one of its ``groups``. NOMAD's HTTP API checks the same
+    when an action is started, with two gaps closed here: without users and
+    groups it lets everybody in, and start_action() called by other code
+    checks nothing."""
+    if not ep.users and not ep.groups:
+        raise RunConfigError(
+            "nobody may run this action yet: an administrator has to select its "
+            "users in nomad.yaml (plugins.entry_points.options."
+            f"'{ENTRY_POINT_ID}': users or groups)")
+    if user_id in (ep.users or ()):
+        return
+    if ep.groups:
+        from nomad.mongo.groups import MongoUserGroup
+
+        if set(ep.groups) & set(MongoUserGroup.get_ids_by_user_id(user_id)):
+            return
+    raise RunConfigError(f"user {user_id} is not allowed to run this action")
+
+
 def prepare_run(data: PrepareRunInput, ep) -> PrepareRunOutput:
-    """New run: check the input, write the chunks, prune deleted materials
-    from the shared stores, then config.json. Prepared run (resume, retry):
-    check user and config hash, and return where it continues."""
+    """Check that the user may run the action, before anything else. New
+    run: check the input, write the chunks, prune deleted materials from the
+    shared stores, then config.json. Prepared run (resume, retry): check user
+    and config hash, and return where it continues."""
     from nomad_materials.data_processing.materials_db import runner
 
+    _check_user(ep, data.workflow_input.user_id)
     run, log, timer, t0 = _context(data.run_id, ep)
     inp, options = data.workflow_input, ep.model_dump()
     if run.prepared:

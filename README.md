@@ -53,6 +53,7 @@ plugins:
   entry_points:
     options:
       nomad_materials.actions.materials:materials_action:
+        users: [<user id>]       # who may run the action (NOMAD user ids)
         source: oasis            # this installation; or api (the NOMAD API in `api`),
                                  # local (files downloaded into `data_dir`)
         cache_dir: /shared/fs/materials-stores   # records, MBTRs, neighbours
@@ -60,6 +61,12 @@ plugins:
         upload_collection: materials
         compute_processes: 4
 ```
+
+**Nobody can run the action until its users are selected**, with `users` (NOMAD
+user ids) and/or `groups` (ids of NOMAD user groups). Anybody else is refused
+when they start or resume a run. `groups: [all]` opens it to every logged-in
+user: a run takes a lot of computing time, so only do this on an installation
+where you trust all users.
 
 `cache_dir` must be reachable by every CPU worker. `upload_groups` and
 `upload_collection` determine the upload ids: changing either moves every
@@ -122,6 +129,8 @@ from local files:
 ## Changes in 0.5.0
 
 Breaking changes compared with 0.3.0:
+- **The action's users must be selected** in `nomad.yaml`
+  ([Configuring the action](#configuring-the-action)).
 - **The `.db` parser is removed.** Entries are created only by the action.
   Its structure code moved to `materials_db/structure_builder.py`.
 - **The schema is regrouped** into subsections (`coverage`,

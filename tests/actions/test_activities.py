@@ -407,6 +407,64 @@ def test_resume_position(env, tmp_path):
     assert rd.position() == ('entries', 0)
 
 
+@pytest.fixture
+def members(monkeypatch):
+    """NOMAD's user groups, faked: group id -> members. As in NOMAD, everybody
+    is in the group 'all'."""
+    from nomad.mongo.groups import MongoUserGroup
+
+    groups = {'team': ['u1']}
+    monkeypatch.setattr(
+        MongoUserGroup, 'get_ids_by_user_id',
+        lambda user_id: ['all'] + [g for g, m in groups.items() if user_id in m])
+    return groups
+
+
+@pytest.mark.parametrize('options', [
+    {'users': None}, {'users': []}, {'users': [], 'groups': []}])
+def test_nobody_may_run_the_action_until_users_are_selected(env, tmp_path, options):
+    """NOMAD's API lets every logged-in user start an action without users
+    and groups."""
+    env(tmp_path, **options)
+    with pytest.raises(ApplicationError, match='nomad.yaml') as e:
+        start()
+    assert e.value.type == 'RunConfigError' and e.value.non_retryable
+    assert list(tmp_path.iterdir()) == []           # nothing read or written
+
+
+@pytest.mark.parametrize('options', [
+    {'users': ['u2']}, {'users': None, 'groups': ['other']},
+    {'users': ['u2'], 'groups': ['other']}])
+def test_other_users_may_not_run_the_action(env, tmp_path, members, options):
+    """Checked here too: only NOMAD's HTTP API checks it, not start_action
+    called by other code."""
+    env(tmp_path, **options)
+    with pytest.raises(ApplicationError, match='not allowed') as e:
+        start(user='u1')
+    assert e.value.type == 'RunConfigError' and e.value.non_retryable
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('options', [
+    {'users': ['u1']}, {'users': None, 'groups': ['team']},
+    {'users': ['u2'], 'groups': ['team']}, {'users': None, 'groups': ['all']}])
+def test_selected_users_may_run_the_action(env, tmp_path, members, options):
+    env(tmp_path, **options)
+    assert start(user='u1').n_chunks == 2
+
+
+def test_a_user_removed_from_the_list_cannot_resume(env, tmp_path):
+    env(tmp_path)
+    start(user='u1')
+    before = tree(tmp_path)
+    env(tmp_path, users=['u2'])
+    with pytest.raises(ApplicationError, match='not allowed'):
+        A.prepare_run(PrepareRunInput(
+            run_id=RUN,
+            workflow_input=MaterialsWorkflowInput(user_id='u1', resume_run_id=RUN)))
+    assert tree(tmp_path) == before
+
+
 def test_resume_refuses_another_user_or_configuration(env, tmp_path):
     env(tmp_path)
     start()
@@ -603,7 +661,7 @@ def test_activities_run_in_a_temporal_activity_context(env, tmp_path):
             PrepareRunInput(
                 run_id=RUN,
                 workflow_input=MaterialsWorkflowInput(
-                    user_id='someone else', resume_run_id=RUN
+                    user_id='u2', resume_run_id=RUN
                 ),
             ),
         )

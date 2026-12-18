@@ -99,6 +99,7 @@ def env(tmp_path, monkeypatch):
             'chunk_size': 1,
             'upload_groups': 1,
             'cache_dir': str(root / 'stores'),
+            'users': ['u1', 'u2'],  # who may run the action
             **options,
         }
         ep = MaterialsActionEntryPoint(name='MaterialsAction', **options)
