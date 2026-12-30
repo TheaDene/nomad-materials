@@ -16,7 +16,7 @@ from pathlib import Path
 
 from nomad_materials.actions.materials.run_state import RunConfigError
 
-NEEDED_SCOPES = ("uploads:read", "uploads:write")
+NEEDED_SCOPES = ("projects:read", "projects:write")
 HTTP_OK = range(200, 300)
 HTTP_REDIRECT = range(300, 400)
 HTTP_REFUSED = (401, 403)
@@ -27,6 +27,12 @@ BUSY = ("blocked by another process", "currently being processed")
 # seconds to connect, and to wait for an answer
 TIMEOUT = (10, 120)
 UPLOAD_TIMEOUT = (10, 3600)         # NOMAD stores the whole file first
+
+
+def _scope_name(scope: str) -> str:
+    """``scope`` under its new name: NOMAD renamed uploads:* to projects:*."""
+    resource, colon, action = scope.partition(":")
+    return f"projects:{action}" if colon and resource == "uploads" else scope
 
 
 class UploadAPIError(RuntimeError):
@@ -68,12 +74,13 @@ class NomadUploads:
             raise RunConfigError(
                 "the personal access token (PAT) is not valid: this NOMAD "
                 "installation did not issue it, or it has expired or was revoked")
-        missing = sorted(set(NEEDED_SCOPES) - set(record.scopes))
+        missing = sorted({_scope_name(s) for s in NEEDED_SCOPES}
+                         - {_scope_name(s) for s in record.scopes})
         if missing:
             raise RunConfigError(
                 f"the personal access token (PAT) lacks the scope(s) "
-                f"{', '.join(missing)}: create one with "
-                f"{' and '.join(NEEDED_SCOPES)}")
+                f"{', '.join(missing)}: create a token that has them (older "
+                f"NOMAD versions call projects:* scopes uploads:*)")
         until = record.expired_at
         if until is not None:
             if until.tzinfo is None:               # MongoDB's times are UTC

@@ -91,9 +91,10 @@ another upload. To split a long list of materials, start several runs: about
 
 **The personal access token (PAT)** given to the action decides which NOMAD
 account owns the upload; it can be another account than the one that starts the
-run. Create it with the scopes `uploads:read` and `uploads:write` only, and let
-it expire after the run will have finished (at least 24 hours from the start,
-option `min_pat_lifetime_h`). It is checked before anything else. It is written
+run. Create it with the scopes `projects:read` and `projects:write` only (older
+NOMAD versions call them `uploads:read` and `uploads:write`), and let it expire
+after the run will have finished (at least 24 hours from the start, option
+`min_pat_lifetime_h`). It is checked before anything else. It is written
 to no file or log. Temporal's history of the run does contain it, encrypted by
 NOMAD except in development mode (`services.mode: development`): use a
 short-lived one there.
@@ -318,8 +319,3 @@ We now recommend using the dedicated [`nomad-distro-dev`](https://github.com/FAI
 ### Template update
 
 We use [`cruft`](https://github.com/cruft/cruft) to update the project based on template changes. To run the check for updates locally, run `cruft update` in the root of the project. More details see the instructions on [`cruft` website](https://cruft.github.io/cruft/#updating-a-project).
-
-## Main contributors
-| Name | E-mail     |
-|------|------------|
-| Thea Denell | [thea.denell@physik.hu-berlin.de](mailto:thea.denell@physik.hu-berlin.de)

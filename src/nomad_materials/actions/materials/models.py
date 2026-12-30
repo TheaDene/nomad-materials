@@ -125,8 +125,9 @@ class MaterialsWorkflowInput(BaseWorkflowInput):
     pat: Pat = Field(
         description='Personal access token (PAT) of the NOMAD account that will '
                     'own the upload and its entries; it may be another account '
-                    'than yours. It needs the scopes uploads:read and '
-                    'uploads:write, and has to stay valid until the run has '
+                    'than yours. It needs the scopes projects:read and '
+                    'projects:write (uploads:read and uploads:write in older '
+                    'NOMAD versions), and has to stay valid until the run has '
                     'finished. Also needed to resume a run.',
     )
     material_ids: list[MaterialId] = Field(

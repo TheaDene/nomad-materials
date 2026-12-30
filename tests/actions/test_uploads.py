@@ -58,10 +58,29 @@ def test_the_account_of_a_good_pat(pats, kw):
     assert NomadUploads('http://x').account(TOKEN, 24) == 'svc'
 
 
+@pytest.mark.parametrize('scopes', [
+    ('projects:read', 'projects:write'),
+    ('uploads:read', 'uploads:write'),
+    ('uploads:read', 'projects:write'),
+])
+def test_old_and_new_scope_names_are_accepted(pats, scopes):
+    pats[PAT] = record(scopes=scopes)
+    assert NomadUploads('http://x').account(TOKEN, 24) == 'svc'
+
+
+@pytest.mark.parametrize('scopes, missing', [
+    (['projects:read'], 'projects:write'),
+    (['entries:read'], 'projects:read, projects:write'),
+])
+def test_only_the_missing_scopes_are_named(pats, scopes, missing):
+    pats[PAT] = record(scopes=scopes)
+    with pytest.raises(RunConfigError) as error:
+        NomadUploads('http://x').account(TOKEN, 24)
+    assert f'lacks the scope(s) {missing}: ' in str(error.value)
+
+
 @pytest.mark.parametrize('rec, message', [
     (None, 'not valid'),
-    (record(scopes=['uploads:read']), 'lacks the scope.*uploads:write'),
-    (record(scopes=['entries:read']), 'uploads:read, uploads:write'),
     (record(hours=23), 'less than 24 hours'),
     (record(hours=23, aware=True), 'less than 24 hours'),
 ])
